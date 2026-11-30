@@ -352,6 +352,46 @@ describe('renderer-inspector.js', () => {
 
       delete window.veloceAPI;
     });
+
+    it('should render Precise Reference section as multiline plain text without tag chips or copy button', async () => {
+      window.veloceAPI = {
+        parseMetadata: vi.fn().mockResolvedValue({
+          prompt: '1girl',
+          source: 'NovelAI Diffusion V5',
+          params: {
+            director_reference_descriptions: [
+              { caption: { base_caption: 'character', char_captions: [] } },
+              { caption: { base_caption: 'costume', char_captions: [] } }
+            ],
+            director_reference_strengths: [1, 0.8],
+            director_reference_secondary_strengths: [0, 0.2],
+            director_reference_information_extracted: [1, 0.9]
+          }
+        })
+      };
+
+      await renderMetadata({ path: 'C:\\test\\pr.jpg', width: 832, height: 1216 });
+
+      const container = document.getElementById('inspector-content');
+      const sections = Array.from(container.querySelectorAll('.inspector-section-block'));
+      const prSec = sections.find(
+        sec => sec.querySelector('.inspector-title-wrapper > span')?.textContent === 'Precise Reference'
+      );
+      expect(prSec).toBeDefined();
+
+      // コピーボタンは非表示、タグチップ化せず text-box で改行を保持して表示されること
+      const copyWrapper = prSec.querySelector('.inspector-copy-wrapper');
+      expect(copyWrapper.style.display).toBe('none');
+      const box = prSec.querySelector('.prompt-look.text-box');
+      expect(box).not.toBeNull();
+      expect(box.querySelector('.diff-tag')).toBeNull();
+      expect(box.textContent).toBe(
+        'キャラクター（character）: 強さ 1 / 第2強さ 0 / 情報抽出量 1\n' +
+        'コスチューム（costume）: 強さ 0.8 / 第2強さ 0.2 / 情報抽出量 0.9'
+      );
+
+      delete window.veloceAPI;
+    });
   });
 
   describe('initInspectorDelegation & Header Path Context Menu', () => {

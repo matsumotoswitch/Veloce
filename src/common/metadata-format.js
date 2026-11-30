@@ -101,6 +101,93 @@ export function parseCharacterCenters(cp) {
   return results;
 }
 
+const DIRECTOR_REFERENCE_TYPE_LABELS = {
+  character: 'キャラクター',
+  style: 'スタイル',
+  costume: 'コスチューム'
+};
+
+/**
+ * 配列の指定インデックスから有限数値を取り出します。欠損・範囲外・非数値の場合は null を返します。
+ * @param {unknown} arr
+ * @param {number} index
+ * @returns {number|null}
+ */
+function getFiniteNumberAt(arr, index) {
+  if (!Array.isArray(arr) || index < 0 || index >= arr.length) return null;
+  const val = arr[index];
+  return (typeof val === 'number' && Number.isFinite(val)) ? val : null;
+}
+
+/**
+ * NovelAI V5 Precise Reference の並行配列から参照情報の要約配列を抽出します。
+ * director_reference_descriptions が非空配列のときのみ配列を返し、それ以外は null を返します。
+ * @param {object} params
+ * @returns {Array<{type: string, strength: number|null, secondaryStrength: number|null, informationExtracted: number|null}>|null}
+ */
+function extractDirectorReferences(params) {
+  if (!params || !Array.isArray(params.director_reference_descriptions) || params.director_reference_descriptions.length === 0) {
+    return null;
+  }
+
+  const descriptions = params.director_reference_descriptions;
+  const strengths = params.director_reference_strengths;
+  const secondaryStrengths = params.director_reference_secondary_strengths;
+  const infoExtracted = params.director_reference_information_extracted;
+
+  const refs = [];
+  for (let i = 0; i < descriptions.length; i++) {
+    const desc = descriptions[i];
+    const rawCaption = (desc && typeof desc === 'object' && desc.caption && typeof desc.caption.base_caption === 'string')
+      ? desc.caption.base_caption.trim()
+      : '';
+    refs.push({
+      type: rawCaption || 'unknown',
+      strength: getFiniteNumberAt(strengths, i),
+      secondaryStrength: getFiniteNumberAt(secondaryStrengths, i),
+      informationExtracted: getFiniteNumberAt(infoExtracted, i)
+    });
+  }
+  return refs;
+}
+
+/**
+ * Precise Reference の抽出結果を表示用の複数行要約テキストに整形します。
+ * 1件につき1行とし、種類（日本語名＋原語、未知の値は原語のみ）と null でない数値のみを並べます。
+ * @param {Array<{type: string, strength: number|null, secondaryStrength: number|null, informationExtracted: number|null}>|null|undefined} directorReferences
+ * @returns {string|null}
+ */
+export function formatDirectorReferencesSummary(directorReferences) {
+  if (!Array.isArray(directorReferences) || directorReferences.length === 0) {
+    return null;
+  }
+
+  const lines = [];
+  for (let i = 0; i < directorReferences.length; i++) {
+    const ref = directorReferences[i];
+    if (!ref || typeof ref !== 'object') continue;
+
+    const rawType = (typeof ref.type === 'string' && ref.type.trim()) ? ref.type.trim() : 'unknown';
+    const jaLabel = DIRECTOR_REFERENCE_TYPE_LABELS[rawType.toLowerCase()];
+    const typeLabel = jaLabel ? `${jaLabel}（${rawType}）` : rawType;
+
+    const metrics = [];
+    if (typeof ref.strength === 'number' && Number.isFinite(ref.strength)) {
+      metrics.push(`強さ ${formatMetadataNumber(ref.strength)}`);
+    }
+    if (typeof ref.secondaryStrength === 'number' && Number.isFinite(ref.secondaryStrength)) {
+      metrics.push(`第2強さ ${formatMetadataNumber(ref.secondaryStrength)}`);
+    }
+    if (typeof ref.informationExtracted === 'number' && Number.isFinite(ref.informationExtracted)) {
+      metrics.push(`情報抽出量 ${formatMetadataNumber(ref.informationExtracted)}`);
+    }
+
+    lines.push(metrics.length > 0 ? `${typeLabel}: ${metrics.join(' / ')}` : typeLabel);
+  }
+
+  return lines.length > 0 ? lines.join('\n') : null;
+}
+
 /**
  * 画像ファイルとメタデータからインスペクター/Diff共通の構造を抽出します。
  * @param {object} file
@@ -202,6 +289,11 @@ export function extractMetadataFields(file, meta = {}) {
     chars: [],
     params: {}
   };
+
+  const directorReferences = extractDirectorReferences(p);
+  if (directorReferences) {
+    data.directorReferences = directorReferences;
+  }
 
   const apCharPrompts = (ap && ap.prompt && Array.isArray(ap.prompt.char_captions)) ? ap.prompt.char_captions : null;
   const apCharUcs = (ap && ap.negative_prompt && Array.isArray(ap.negative_prompt.char_captions)) ? ap.negative_prompt.char_captions : null;
@@ -435,6 +527,13 @@ export function buildInspectorSections(data) {
       sections.push({ title: `キャラクター ${i + 1} 採用除外したい要素`, value: c.adoptedUc, copyable: true });
     }
   });
+
+  if (Array.isArray(data.directorReferences) && data.directorReferences.length > 0) {
+    const preciseRefSummary = formatDirectorReferencesSummary(data.directorReferences);
+    if (preciseRefSummary) {
+      sections.push({ title: 'Precise Reference', value: preciseRefSummary, isText: true });
+    }
+  }
 
   if (data.params.title) {
     sections.push({ title: 'タイトル', value: data.params.title, isParam: true, copyable: true });

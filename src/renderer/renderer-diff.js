@@ -6,7 +6,7 @@
 // ============================================================================
 
 import { escapeHtml, isAudioFile, getAudioCoverUrl, AUDIO_PLACEHOLDER_URL } from '../common/utils.js';
-import { extractMetadataFields, parsePromptTags, formatRequestType, isExcludeSectionTitle } from '../common/metadata-format.js';
+import { extractMetadataFields, parsePromptTags, formatRequestType, isExcludeSectionTitle, formatDirectorReferencesSummary } from '../common/metadata-format.js';
 import { UIManager, uiManager } from './renderer-ui.js';
 
 const CHIP_HINT_INCLUDE = 'クリックでコピー / Shift+クリックでフィルタ切替';
@@ -60,7 +60,8 @@ export function showDiffModal(file1, file2, meta1 = {}, meta2 = {}, uiInstance =
       }).join('');
     };
 
-    const boxClass = isParam ? "prompt-look param-box" : "prompt-look";
+    const isMultilineParam = isParam && (String(v1).includes('\n') || String(v2).includes('\n'));
+    const boxClass = isMultilineParam ? 'prompt-look text-box' : (isParam ? 'prompt-look param-box' : 'prompt-look');
 
     const isCopyable = title === 'プロンプト' ||
                        title === '除外したい要素' ||
@@ -176,6 +177,12 @@ export function showDiffModal(file1, file2, meta1 = {}, meta2 = {}, uiInstance =
     if (c1.adoptedUc || c2.adoptedUc) {
       contentHtml += renderSideBySideSection(`キャラクター ${i + 1} 採用除外したい要素`, c1.adoptedUc, c2.adoptedUc);
     }
+  }
+
+  const preciseRef1 = formatDirectorReferencesSummary(d1.directorReferences);
+  const preciseRef2 = formatDirectorReferencesSummary(d2.directorReferences);
+  if (preciseRef1 || preciseRef2) {
+    contentHtml += renderSideBySideSection('Precise Reference', preciseRef1, preciseRef2, true);
   }
 
   contentHtml += renderSideBySideSection('画像サイズ', d1.params.resolution, d2.params.resolution, true);

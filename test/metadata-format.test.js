@@ -6,7 +6,8 @@ import {
   highlightSearchTerms,
   createSearchTermsRegex,
   extractMetadataFields,
-  buildInspectorSections
+  buildInspectorSections,
+  formatDirectorReferencesSummary
 } from '../src/common/metadata-format.js';
 
 describe('Metadata Format Utils', () => {
@@ -537,6 +538,145 @@ describe('Metadata Format Utils', () => {
         expect(negSection).toBeDefined();
         expect(negSection.subLabel).toBeNull();
         expect(negSection.value).toBe('lowres, bad quality');
+      });
+    });
+
+    describe('Precise Reference (NovelAI V5 director_reference_*)', () => {
+      it('should extract style + costume sample and build Precise Reference section', () => {
+        const file = { name: 'seed_598029184.png' };
+        const meta = {
+          prompt: '1girl',
+          source: 'NovelAI Diffusion V5',
+          params: {
+            director_reference_descriptions: [
+              { caption: { base_caption: 'style', char_captions: [] }, use_coords: false, use_order: false, legacy_uc: false },
+              { caption: { base_caption: 'costume', char_captions: [] }, use_coords: false, use_order: false, legacy_uc: false }
+            ],
+            director_reference_strengths: [0.8, 1],
+            director_reference_secondary_strengths: [0, 0.25],
+            director_reference_information_extracted: [1, 0.9]
+          }
+        };
+
+        const extracted = extractMetadataFields(file, meta);
+        expect(extracted.requestType).toBe('CharacterReference');
+        expect(extracted.directorReferences).toEqual([
+          { type: 'style', strength: 0.8, secondaryStrength: 0, informationExtracted: 1 },
+          { type: 'costume', strength: 1, secondaryStrength: 0.25, informationExtracted: 0.9 }
+        ]);
+
+        const sections = buildInspectorSections(extracted);
+        const prIdx = sections.findIndex(s => s.title === 'Precise Reference');
+        const sizeIdx = sections.findIndex(s => s.title === '画像サイズ');
+        expect(prIdx).toBeGreaterThan(-1);
+        expect(prIdx).toBeLessThan(sizeIdx);
+        expect(sections[prIdx].copyable).toBeUndefined();
+        expect(sections[prIdx].isText).toBe(true);
+        expect(sections[prIdx].value).toBe(
+          'スタイル（style）: 強さ 0.8 / 第2強さ 0 / 情報抽出量 1\n' +
+          'コスチューム（costume）: 強さ 1 / 第2強さ 0.25 / 情報抽出量 0.9'
+        );
+      });
+
+      it('should extract character + costume sample accurately', () => {
+        const file = { name: 'seed_1648411109.png' };
+        const meta = {
+          prompt: '1girl',
+          params: {
+            director_reference_descriptions: [
+              { caption: { base_caption: 'character', char_captions: [] }, use_coords: false, use_order: false, legacy_uc: false },
+              { caption: { base_caption: 'costume', char_captions: [] }, use_coords: false, use_order: false, legacy_uc: false }
+            ],
+            director_reference_strengths: [1, 0.7],
+            director_reference_secondary_strengths: [0, 0],
+            director_reference_information_extracted: [1, 1]
+          }
+        };
+
+        const extracted = extractMetadataFields(file, meta);
+        expect(extracted.directorReferences).toEqual([
+          { type: 'character', strength: 1, secondaryStrength: 0, informationExtracted: 1 },
+          { type: 'costume', strength: 0.7, secondaryStrength: 0, informationExtracted: 1 }
+        ]);
+        expect(formatDirectorReferencesSummary(extracted.directorReferences)).toBe(
+          'キャラクター（character）: 強さ 1 / 第2強さ 0 / 情報抽出量 1\n' +
+          'コスチューム（costume）: 強さ 0.7 / 第2強さ 0 / 情報抽出量 1'
+        );
+      });
+
+      it('should extract 3-item mixed sample (character + style + costume) as 3 lines', () => {
+        const file = { name: 'seed_1380927796.png' };
+        const meta = {
+          prompt: '1girl',
+          params: {
+            director_reference_descriptions: [
+              { caption: { base_caption: 'character', char_captions: [] } },
+              { caption: { base_caption: 'style', char_captions: [] } },
+              { caption: { base_caption: 'costume', char_captions: [] } }
+            ],
+            director_reference_strengths: [1, 0.6, 0.9],
+            director_reference_secondary_strengths: [0, 0.1, 0.2],
+            director_reference_information_extracted: [1, 0.8, 1]
+          }
+        };
+
+        const extracted = extractMetadataFields(file, meta);
+        expect(extracted.directorReferences).toHaveLength(3);
+        const lines = formatDirectorReferencesSummary(extracted.directorReferences).split('\n');
+        expect(lines).toEqual([
+          'キャラクター（character）: 強さ 1 / 第2強さ 0 / 情報抽出量 1',
+          'スタイル（style）: 強さ 0.6 / 第2強さ 0.1 / 情報抽出量 0.8',
+          'コスチューム（costume）: 強さ 0.9 / 第2強さ 0.2 / 情報抽出量 1'
+        ]);
+      });
+
+      it('should omit directorReferences and Precise Reference section when all 4 keys are null', () => {
+        const file = { name: 'normal.png' };
+        const meta = {
+          prompt: '1girl',
+          params: {
+            director_reference_descriptions: null,
+            director_reference_strengths: null,
+            director_reference_secondary_strengths: null,
+            director_reference_information_extracted: null
+          }
+        };
+
+        const extracted = extractMetadataFields(file, meta);
+        expect(extracted.directorReferences).toBeUndefined();
+        expect(extracted.requestType).toBeNull();
+
+        const sections = buildInspectorSections(extracted);
+        expect(sections.some(s => s.title === 'Precise Reference')).toBe(false);
+      });
+
+      it('should tolerate mismatched array lengths, missing numbers, and unknown types without throwing', () => {
+        const file = { name: 'partial.jpg' };
+        const meta = {
+          prompt: '1girl',
+          params: {
+            director_reference_descriptions: [
+              { caption: { base_caption: 'pose' } },
+              { caption: {} },
+              null
+            ],
+            director_reference_strengths: [0.5, 'not-a-number'],
+            director_reference_secondary_strengths: null,
+            director_reference_information_extracted: [1]
+          }
+        };
+
+        const extracted = extractMetadataFields(file, meta);
+        expect(extracted.directorReferences).toEqual([
+          { type: 'pose', strength: 0.5, secondaryStrength: null, informationExtracted: 1 },
+          { type: 'unknown', strength: null, secondaryStrength: null, informationExtracted: null },
+          { type: 'unknown', strength: null, secondaryStrength: null, informationExtracted: null }
+        ]);
+        expect(formatDirectorReferencesSummary(extracted.directorReferences)).toBe(
+          'pose: 強さ 0.5 / 情報抽出量 1\n' +
+          'unknown\n' +
+          'unknown'
+        );
       });
     });
   });
