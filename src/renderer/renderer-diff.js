@@ -6,7 +6,7 @@
 // ============================================================================
 
 import { escapeHtml, isAudioFile, getAudioCoverUrl, AUDIO_PLACEHOLDER_URL } from '../common/utils.js';
-import { extractMetadataFields, parsePromptTags, formatRequestType, isExcludeSectionTitle, formatDirectorReferencesSummary, formatVibeTransfersSummary } from '../common/metadata-format.js';
+import { extractMetadataFields, parsePromptTags, formatRequestType, isExcludeSectionTitle, formatDirectorReferencesSummary, formatVibeTransfersSummary, formatImg2ImgSummary } from '../common/metadata-format.js';
 import { UIManager, uiManager } from './renderer-ui.js';
 
 const CHIP_HINT_INCLUDE = 'クリックでコピー / Shift+クリックでフィルタ切替';
@@ -189,6 +189,12 @@ export function showDiffModal(file1, file2, meta1 = {}, meta2 = {}, uiInstance =
   const vibeTransfer2 = formatVibeTransfersSummary(d2.vibeTransfers);
   if (vibeTransfer1 || vibeTransfer2) {
     contentHtml += renderSideBySideSection('Vibe Transfer', vibeTransfer1, vibeTransfer2, true);
+  }
+
+  const img2img1 = formatImg2ImgSummary(d1.img2img);
+  const img2img2 = formatImg2ImgSummary(d2.img2img);
+  if (img2img1 || img2img2) {
+    contentHtml += renderSideBySideSection('Img2Img', img2img1, img2img2, true);
   }
 
   contentHtml += renderSideBySideSection('画像サイズ', d1.params.resolution, d2.params.resolution, true);

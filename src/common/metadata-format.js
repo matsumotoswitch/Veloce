@@ -117,6 +117,23 @@ const DIRECTOR_REFERENCE_PRESENTATION = {
 };
 
 export const DIRECTOR_REFERENCE_MAX_STRENGTH = 5;
+export const VIBE_TRANSFER_MAX_STRENGTH = 1;
+export const IMG2IMG_MAX_VALUE = 1;
+
+/**
+ * 数値と上限値からバー表示用の割合（0〜100%）を算出します。
+ * null・非数値は 0 を返し、範囲外は 0〜100 にクランプします。
+ * @param {unknown} value
+ * @param {number} maxValue
+ * @returns {number}
+ */
+function calculateBarPercent(value, maxValue) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || typeof maxValue !== 'number' || maxValue <= 0) {
+    return 0;
+  }
+  const clamped = Math.max(0, Math.min(maxValue, value));
+  return Math.round((clamped / maxValue) * 10000) / 100;
+}
 
 /**
  * Precise Reference の強度（0〜5）をバー表示用の割合（0〜100%）に変換します。
@@ -125,9 +142,27 @@ export const DIRECTOR_REFERENCE_MAX_STRENGTH = 5;
  * @returns {number}
  */
 export function getDirectorReferenceStrengthPercent(strength) {
-  if (typeof strength !== 'number' || !Number.isFinite(strength)) return 0;
-  const clamped = Math.max(0, Math.min(DIRECTOR_REFERENCE_MAX_STRENGTH, strength));
-  return Math.round((clamped / DIRECTOR_REFERENCE_MAX_STRENGTH) * 10000) / 100;
+  return calculateBarPercent(strength, DIRECTOR_REFERENCE_MAX_STRENGTH);
+}
+
+/**
+ * Vibe Transfer の強さ・情報抽出量（0〜1）をバー表示用の割合（0〜100%）に変換します。
+ * null・非数値は 0 を返し、範囲外は 0〜100 にクランプします。
+ * @param {unknown} value
+ * @returns {number}
+ */
+export function getVibeTransferStrengthPercent(value) {
+  return calculateBarPercent(value, VIBE_TRANSFER_MAX_STRENGTH);
+}
+
+/**
+ * Img2Img の強度・ノイズ（0〜1）をバー表示用の割合（0〜100%）に変換します。
+ * null・非数値は 0 を返し、範囲外は 0〜100 にクランプします。
+ * @param {unknown} value
+ * @returns {number}
+ */
+export function getImg2ImgValuePercent(value) {
+  return calculateBarPercent(value, IMG2IMG_MAX_VALUE);
 }
 
 /**
@@ -291,6 +326,54 @@ export function formatVibeTransfersSummary(vibeTransfers) {
 }
 
 /**
+ * Img2Img リクエスト（Img2ImgRequest / ImageToImageRequest）から強度・ノイズ・追加ノイズシードを抽出します。
+ * Img2Img 以外、または 3 項目すべてが欠損・非数値の場合は null を返します。
+ * @param {object} params
+ * @param {string|null} rawRequestType
+ * @returns {{strength: number|null, noise: number|null, extraNoiseSeed: number|null}|null}
+ */
+function extractImg2Img(params, rawRequestType) {
+  const isImg2ImgRequest = rawRequestType === 'Img2ImgRequest' || rawRequestType === 'ImageToImageRequest';
+  if (!isImg2ImgRequest || !params) {
+    return null;
+  }
+
+  const strength = getFiniteNumber(params.strength);
+  const noise = getFiniteNumber(params.noise);
+  const extraNoiseSeed = getFiniteNumber(params.extra_noise_seed);
+
+  if (strength === null && noise === null && extraNoiseSeed === null) {
+    return null;
+  }
+  return { strength, noise, extraNoiseSeed };
+}
+
+/**
+ * Img2Img の抽出結果を Diff 表示用の要約テキストに整形します。
+ * 値が存在する項目のみを並べ、すべて欠損または null の場合は null を返します。
+ * @param {{strength: number|null, noise: number|null, extraNoiseSeed: number|null}|null|undefined} img2img
+ * @returns {string|null}
+ */
+export function formatImg2ImgSummary(img2img) {
+  if (!img2img || typeof img2img !== 'object') {
+    return null;
+  }
+
+  const metrics = [];
+  if (typeof img2img.strength === 'number' && Number.isFinite(img2img.strength)) {
+    metrics.push(`強度 ${formatMetadataNumber(img2img.strength)}`);
+  }
+  if (typeof img2img.noise === 'number' && Number.isFinite(img2img.noise)) {
+    metrics.push(`ノイズ ${formatMetadataNumber(img2img.noise)}`);
+  }
+  if (typeof img2img.extraNoiseSeed === 'number' && Number.isFinite(img2img.extraNoiseSeed)) {
+    metrics.push(`追加ノイズシード ${String(img2img.extraNoiseSeed)}`);
+  }
+
+  return metrics.length > 0 ? metrics.join(' / ') : null;
+}
+
+/**
  * 画像ファイルとメタデータからインスペクター/Diff共通の構造を抽出します。
  * @param {object} file
  * @param {object} meta
@@ -402,6 +485,11 @@ export function extractMetadataFields(file, meta = {}) {
   const vibeTransfers = extractVibeTransfers(p);
   if (vibeTransfers) {
     data.vibeTransfers = vibeTransfers;
+  }
+
+  const img2img = extractImg2Img(p, rawRequestType);
+  if (img2img) {
+    data.img2img = img2img;
   }
 
   const apCharPrompts = (ap && ap.prompt && Array.isArray(ap.prompt.char_captions)) ? ap.prompt.char_captions : null;
@@ -649,9 +737,32 @@ export function buildInspectorSections(data) {
   }
 
   if (Array.isArray(data.vibeTransfers) && data.vibeTransfers.length > 0) {
-    const vibeTransferSummary = formatVibeTransfersSummary(data.vibeTransfers);
-    if (vibeTransferSummary) {
-      sections.push({ title: 'Vibe Transfer', value: vibeTransferSummary, isText: true });
+    const validTransfers = data.vibeTransfers.filter(
+      item => item && typeof item === 'object' &&
+        ((typeof item.strength === 'number' && Number.isFinite(item.strength)) ||
+         (typeof item.informationExtracted === 'number' && Number.isFinite(item.informationExtracted)))
+    );
+    if (validTransfers.length > 0) {
+      sections.push({
+        title: 'Vibe Transfer',
+        isVibeTransfer: true,
+        transfers: validTransfers
+      });
+    }
+  }
+
+  if (data.img2img && typeof data.img2img === 'object') {
+    const strength = getFiniteNumber(data.img2img.strength);
+    const noise = getFiniteNumber(data.img2img.noise);
+    const extraNoiseSeed = getFiniteNumber(data.img2img.extraNoiseSeed);
+    if (strength !== null || noise !== null || extraNoiseSeed !== null) {
+      sections.push({
+        title: 'Img2Img',
+        isImg2Img: true,
+        strength,
+        noise,
+        extraNoiseSeed
+      });
     }
   }
 
@@ -687,16 +798,6 @@ export function buildInspectorSections(data) {
     { title: '除外したい要素の強さ', value: data.params.uncond_scale, isParam: true },
     { title: '生成パラメータ (Raw)', value: data.params.rawParameters, isRaw: true }
   );
-
-  if (typeof data.params.img2imgStrength === 'number' && Number.isFinite(data.params.img2imgStrength)) {
-    sections.push({ title: '強度', value: formatMetadataNumber(data.params.img2imgStrength), isParam: true });
-  }
-  if (typeof data.params.img2imgNoise === 'number' && Number.isFinite(data.params.img2imgNoise)) {
-    sections.push({ title: 'ノイズ', value: formatMetadataNumber(data.params.img2imgNoise), isParam: true });
-  }
-  if (typeof data.params.extraNoiseSeed === 'number' && Number.isFinite(data.params.extraNoiseSeed)) {
-    sections.push({ title: '追加ノイズシード', value: String(data.params.extraNoiseSeed), isParam: true });
-  }
 
   // キャラクター位置指定データが存在する場合、各種パラメータの下に「位置」セクションを追加
   if (data.charPositions && data.charPositions.length > 0) {

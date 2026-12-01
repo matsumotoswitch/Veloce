@@ -11,7 +11,9 @@ import {
   buildInspectorSections,
   formatMetadataNumber,
   getDirectorReferencePresentation,
-  getDirectorReferenceStrengthPercent
+  getDirectorReferenceStrengthPercent,
+  getVibeTransferStrengthPercent,
+  getImg2ImgValuePercent
 } from '../common/metadata-format.js';
 
 /**
@@ -1271,6 +1273,142 @@ function createInspectorSectionElement(title, value, isParam = false, isRaw = fa
     }
 
     box.appendChild(frag);
+  } else if (sectionObj && sectionObj.isVibeTransfer && Array.isArray(sectionObj.transfers)) {
+    const validTransfers = sectionObj.transfers.filter(
+      item => item && typeof item === 'object' &&
+        ((typeof item.strength === 'number' && Number.isFinite(item.strength)) ||
+         (typeof item.informationExtracted === 'number' && Number.isFinite(item.informationExtracted)))
+    );
+    const hasAnyInfo = validTransfers.some(
+      item => typeof item.informationExtracted === 'number' && Number.isFinite(item.informationExtracted)
+    );
+    box.className = hasAnyInfo
+      ? 'prompt-look inspector-precise-ref-box inspector-vibe-transfer-box has-info-extracted'
+      : 'prompt-look inspector-precise-ref-box inspector-vibe-transfer-box';
+
+    const frag = document.createDocumentFragment();
+    const showItemHeading = validTransfers.length > 1;
+
+    for (let i = 0; i < validTransfers.length; i++) {
+      const item = validTransfers[i];
+      if (i > 0) {
+        const divider = document.createElement('hr');
+        divider.className = 'inspector-precise-ref-divider';
+        frag.appendChild(divider);
+      }
+
+      const itemEl = document.createElement('div');
+      itemEl.className = 'inspector-precise-ref-item';
+
+      if (showItemHeading) {
+        const headingEl = document.createElement('div');
+        headingEl.className = 'inspector-precise-ref-heading';
+        headingEl.textContent = `参照 ${i + 1}`;
+        itemEl.appendChild(headingEl);
+      }
+
+      if (typeof item.strength === 'number' && Number.isFinite(item.strength)) {
+        const strengthRow = document.createElement('div');
+        strengthRow.className = 'inspector-precise-ref-strength-row';
+
+        const strengthLabel = document.createElement('span');
+        strengthLabel.className = 'inspector-precise-ref-strength-label';
+        strengthLabel.textContent = `強さ：${formatMetadataNumber(item.strength)}`;
+
+        const barTrack = document.createElement('div');
+        barTrack.className = 'inspector-precise-ref-bar-track';
+
+        const barFill = document.createElement('div');
+        barFill.className = 'inspector-precise-ref-bar-fill';
+        barFill.style.width = `${getVibeTransferStrengthPercent(item.strength)}%`;
+
+        barTrack.appendChild(barFill);
+        strengthRow.appendChild(strengthLabel);
+        strengthRow.appendChild(barTrack);
+        itemEl.appendChild(strengthRow);
+      }
+
+      if (typeof item.informationExtracted === 'number' && Number.isFinite(item.informationExtracted)) {
+        const infoRow = document.createElement('div');
+        infoRow.className = 'inspector-precise-ref-strength-row';
+
+        const infoLabel = document.createElement('span');
+        infoLabel.className = 'inspector-precise-ref-strength-label';
+        infoLabel.textContent = `情報抽出量：${formatMetadataNumber(item.informationExtracted)}`;
+
+        const barTrack = document.createElement('div');
+        barTrack.className = 'inspector-precise-ref-bar-track';
+
+        const barFill = document.createElement('div');
+        barFill.className = 'inspector-precise-ref-bar-fill';
+        barFill.style.width = `${getVibeTransferStrengthPercent(item.informationExtracted)}%`;
+
+        barTrack.appendChild(barFill);
+        infoRow.appendChild(infoLabel);
+        infoRow.appendChild(barTrack);
+        itemEl.appendChild(infoRow);
+      }
+
+      frag.appendChild(itemEl);
+    }
+
+    box.appendChild(frag);
+  } else if (sectionObj && sectionObj.isImg2Img) {
+    box.className = 'prompt-look inspector-precise-ref-box inspector-img2img-box';
+
+    const itemEl = document.createElement('div');
+    itemEl.className = 'inspector-precise-ref-item';
+
+    if (typeof sectionObj.strength === 'number' && Number.isFinite(sectionObj.strength)) {
+      const strengthRow = document.createElement('div');
+      strengthRow.className = 'inspector-precise-ref-strength-row';
+
+      const strengthLabel = document.createElement('span');
+      strengthLabel.className = 'inspector-precise-ref-strength-label';
+      strengthLabel.textContent = `強度：${formatMetadataNumber(sectionObj.strength)}`;
+
+      const barTrack = document.createElement('div');
+      barTrack.className = 'inspector-precise-ref-bar-track';
+
+      const barFill = document.createElement('div');
+      barFill.className = 'inspector-precise-ref-bar-fill';
+      barFill.style.width = `${getImg2ImgValuePercent(sectionObj.strength)}%`;
+
+      barTrack.appendChild(barFill);
+      strengthRow.appendChild(strengthLabel);
+      strengthRow.appendChild(barTrack);
+      itemEl.appendChild(strengthRow);
+    }
+
+    if (typeof sectionObj.noise === 'number' && Number.isFinite(sectionObj.noise)) {
+      const noiseRow = document.createElement('div');
+      noiseRow.className = 'inspector-precise-ref-strength-row';
+
+      const noiseLabel = document.createElement('span');
+      noiseLabel.className = 'inspector-precise-ref-strength-label';
+      noiseLabel.textContent = `ノイズ：${formatMetadataNumber(sectionObj.noise)}`;
+
+      const barTrack = document.createElement('div');
+      barTrack.className = 'inspector-precise-ref-bar-track';
+
+      const barFill = document.createElement('div');
+      barFill.className = 'inspector-precise-ref-bar-fill';
+      barFill.style.width = `${getImg2ImgValuePercent(sectionObj.noise)}%`;
+
+      barTrack.appendChild(barFill);
+      noiseRow.appendChild(noiseLabel);
+      noiseRow.appendChild(barTrack);
+      itemEl.appendChild(noiseRow);
+    }
+
+    if (typeof sectionObj.extraNoiseSeed === 'number' && Number.isFinite(sectionObj.extraNoiseSeed)) {
+      const seedRow = document.createElement('div');
+      seedRow.className = 'inspector-img2img-seed-row';
+      seedRow.textContent = `追加ノイズシード：${String(sectionObj.extraNoiseSeed)}`;
+      itemEl.appendChild(seedRow);
+    }
+
+    box.appendChild(itemEl);
   } else if (isRaw || (sectionObj && sectionObj.isText)) {
     box.className = (sectionObj && sectionObj.isText) ? 'prompt-look text-box' : 'prompt-look raw-box';
     box.textContent = String(value);
@@ -1393,6 +1531,14 @@ export async function updateMetadataOverlay() {
       if (!s) return false;
       if (s.isPreciseReference) {
         return Array.isArray(s.references) && s.references.length > 0;
+      }
+      if (s.isVibeTransfer) {
+        return Array.isArray(s.transfers) && s.transfers.length > 0;
+      }
+      if (s.isImg2Img) {
+        return (typeof s.strength === 'number' && Number.isFinite(s.strength)) ||
+          (typeof s.noise === 'number' && Number.isFinite(s.noise)) ||
+          (typeof s.extraNoiseSeed === 'number' && Number.isFinite(s.extraNoiseSeed));
       }
       return s.value !== null && s.value !== undefined && s.value !== '' && s.value !== '-';
     });

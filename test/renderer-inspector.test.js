@@ -447,6 +447,146 @@ describe('renderer-inspector.js', () => {
 
       delete window.veloceAPI;
     });
+
+    it('should render Vibe Transfer structured box with strength/info bars, conditional subheadings, and dividers', async () => {
+      // 1件のみ・情報抽出量空配列（seed 3900526869 形状）
+      window.veloceAPI = {
+        parseMetadata: vi.fn().mockResolvedValue({
+          prompt: '1girl',
+          source: 'NovelAI Diffusion V4.5',
+          params: {
+            request_type: 'PromptGenerateRequest',
+            reference_strength_multiple: [0.6],
+            reference_information_extracted_multiple: []
+          }
+        })
+      };
+
+      await renderMetadata({ path: 'C:\\test\\seed_3900526869.png', width: 832, height: 1216 });
+
+      const container = document.getElementById('inspector-content');
+      const getVisibleSection = (title) => Array.from(container.querySelectorAll('.inspector-section-block'))
+        .filter(sec => sec.style.display !== 'none')
+        .find(sec => sec.querySelector('.inspector-title-wrapper > span')?.textContent === title);
+
+      const singleVibeSec = getVisibleSection('Vibe Transfer');
+      expect(singleVibeSec).toBeDefined();
+      expect(singleVibeSec.querySelector('.inspector-copy-wrapper').style.display).toBe('none');
+      const singleBox = singleVibeSec.querySelector('.prompt-look.inspector-vibe-transfer-box');
+      expect(singleBox).not.toBeNull();
+      expect(singleBox.querySelectorAll('.inspector-precise-ref-item')).toHaveLength(1);
+      expect(singleBox.querySelectorAll('.inspector-precise-ref-divider')).toHaveLength(0);
+      expect(singleBox.querySelector('.inspector-precise-ref-heading')).toBeNull();
+      const singleRows = Array.from(singleBox.querySelectorAll('.inspector-precise-ref-strength-row'));
+      expect(singleRows).toHaveLength(1);
+      expect(singleRows[0].querySelector('.inspector-precise-ref-strength-label')?.textContent).toBe('強さ：0.6');
+      expect(singleRows[0].querySelector('.inspector-precise-ref-bar-fill')?.style.width).toBe('60%');
+
+      // 複数件・情報抽出量あり
+      window.veloceAPI.parseMetadata = vi.fn().mockResolvedValue({
+        prompt: '1girl',
+        source: 'NovelAI Diffusion V4.5',
+        params: {
+          request_type: 'PromptGenerateRequest',
+          reference_strength_multiple: [0.6, 0.3],
+          reference_information_extracted_multiple: [1, 0.5]
+        }
+      });
+
+      await renderMetadata({ path: 'C:\\test\\vibe_multi.png', width: 832, height: 1216 });
+
+      const multiVibeSec = getVisibleSection('Vibe Transfer');
+      const multiBox = multiVibeSec.querySelector('.prompt-look.inspector-vibe-transfer-box.has-info-extracted');
+      expect(multiBox).not.toBeNull();
+      const items = Array.from(multiBox.querySelectorAll('.inspector-precise-ref-item'));
+      expect(items).toHaveLength(2);
+      expect(multiBox.querySelectorAll('.inspector-precise-ref-divider')).toHaveLength(1);
+
+      expect(items[0].querySelector('.inspector-precise-ref-heading')?.textContent).toBe('参照 1');
+      const rows0 = Array.from(items[0].querySelectorAll('.inspector-precise-ref-strength-row'));
+      expect(rows0).toHaveLength(2);
+      expect(rows0[0].querySelector('.inspector-precise-ref-strength-label')?.textContent).toBe('強さ：0.6');
+      expect(rows0[0].querySelector('.inspector-precise-ref-bar-fill')?.style.width).toBe('60%');
+      expect(rows0[1].querySelector('.inspector-precise-ref-strength-label')?.textContent).toBe('情報抽出量：1');
+      expect(rows0[1].querySelector('.inspector-precise-ref-bar-fill')?.style.width).toBe('100%');
+
+      expect(items[1].querySelector('.inspector-precise-ref-heading')?.textContent).toBe('参照 2');
+      const rows1 = Array.from(items[1].querySelectorAll('.inspector-precise-ref-strength-row'));
+      expect(rows1).toHaveLength(2);
+      expect(rows1[0].querySelector('.inspector-precise-ref-strength-label')?.textContent).toBe('強さ：0.3');
+      expect(rows1[0].querySelector('.inspector-precise-ref-bar-fill')?.style.width).toBe('30%');
+      expect(rows1[1].querySelector('.inspector-precise-ref-strength-label')?.textContent).toBe('情報抽出量：0.5');
+      expect(rows1[1].querySelector('.inspector-precise-ref-bar-fill')?.style.width).toBe('50%');
+
+      delete window.veloceAPI;
+    });
+
+    it('should render Img2Img structured box with strength/noise bars and seed row, omitting null rows and legacy param rows', async () => {
+      window.veloceAPI = {
+        parseMetadata: vi.fn().mockResolvedValue({
+          prompt: '1girl',
+          source: 'NovelAI Diffusion V4.5',
+          params: {
+            request_type: 'Img2ImgRequest',
+            strength: 0.7,
+            noise: 0.05,
+            extra_noise_seed: 1993016503
+          }
+        })
+      };
+
+      await renderMetadata({ path: 'C:\\test\\seed_1993016504.png', width: 832, height: 1216 });
+
+      const container = document.getElementById('inspector-content');
+      const getVisibleSections = () => Array.from(container.querySelectorAll('.inspector-section-block'))
+        .filter(sec => sec.style.display !== 'none');
+
+      const visibleSections = getVisibleSections();
+      const titles = visibleSections.map(sec => sec.querySelector('.inspector-title-wrapper > span')?.textContent);
+      expect(titles).toContain('Img2Img');
+      expect(titles).not.toContain('強度');
+      expect(titles).not.toContain('ノイズ');
+      expect(titles).not.toContain('追加ノイズシード');
+
+      const img2imgSec = visibleSections.find(
+        sec => sec.querySelector('.inspector-title-wrapper > span')?.textContent === 'Img2Img'
+      );
+      expect(img2imgSec.querySelector('.inspector-copy-wrapper').style.display).toBe('none');
+      const box = img2imgSec.querySelector('.prompt-look.inspector-img2img-box');
+      expect(box).not.toBeNull();
+
+      const barRows = Array.from(box.querySelectorAll('.inspector-precise-ref-strength-row'));
+      expect(barRows).toHaveLength(2);
+      expect(barRows[0].querySelector('.inspector-precise-ref-strength-label')?.textContent).toBe('強度：0.7');
+      expect(barRows[0].querySelector('.inspector-precise-ref-bar-fill')?.style.width).toBe('70%');
+      expect(barRows[1].querySelector('.inspector-precise-ref-strength-label')?.textContent).toBe('ノイズ：0.05');
+      expect(barRows[1].querySelector('.inspector-precise-ref-bar-fill')?.style.width).toBe('5%');
+      expect(box.querySelector('.inspector-img2img-seed-row')?.textContent).toBe('追加ノイズシード：1993016503');
+
+      // null 項目は行自体を省略すること
+      window.veloceAPI.parseMetadata = vi.fn().mockResolvedValue({
+        prompt: '1girl',
+        source: 'NovelAI Diffusion V4.5',
+        params: {
+          request_type: 'Img2ImgRequest',
+          strength: 0.4,
+          noise: null,
+          extra_noise_seed: null
+        }
+      });
+
+      await renderMetadata({ path: 'C:\\test\\img2img_partial.png', width: 832, height: 1216 });
+      const partialSec = getVisibleSections().find(
+        sec => sec.querySelector('.inspector-title-wrapper > span')?.textContent === 'Img2Img'
+      );
+      const partialBox = partialSec.querySelector('.prompt-look.inspector-img2img-box');
+      expect(partialBox.querySelectorAll('.inspector-precise-ref-strength-row')).toHaveLength(1);
+      expect(partialBox.querySelector('.inspector-precise-ref-strength-label')?.textContent).toBe('強度：0.4');
+      expect(partialBox.querySelector('.inspector-precise-ref-bar-fill')?.style.width).toBe('40%');
+      expect(partialBox.querySelector('.inspector-img2img-seed-row')).toBeNull();
+
+      delete window.veloceAPI;
+    });
   });
 
   describe('initInspectorDelegation & Header Path Context Menu', () => {

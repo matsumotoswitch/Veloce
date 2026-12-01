@@ -10,7 +10,10 @@ import {
   formatDirectorReferencesSummary,
   getDirectorReferencePresentation,
   getDirectorReferenceStrengthPercent,
-  formatVibeTransfersSummary
+  getVibeTransferStrengthPercent,
+  getImg2ImgValuePercent,
+  formatVibeTransfersSummary,
+  formatImg2ImgSummary
 } from '../src/common/metadata-format.js';
 
 describe('Metadata Format Utils', () => {
@@ -709,7 +712,25 @@ describe('Metadata Format Utils', () => {
     });
 
     describe('Img2Img parameters (strength / noise / extra_noise_seed)', () => {
-      it('should extract and render 強度, ノイズ, 追加ノイズシード for Img2ImgRequest right after rawParameters', () => {
+      it('should calculate Vibe Transfer and Img2Img bar percentages on a 0-1 scale with clamping', () => {
+        expect(getVibeTransferStrengthPercent(0)).toBe(0);
+        expect(getVibeTransferStrengthPercent(0.6)).toBe(60);
+        expect(getVibeTransferStrengthPercent(1)).toBe(100);
+        expect(getVibeTransferStrengthPercent(1.5)).toBe(100);
+        expect(getVibeTransferStrengthPercent(-0.2)).toBe(0);
+        expect(getVibeTransferStrengthPercent(null)).toBe(0);
+        expect(getVibeTransferStrengthPercent(Number.NaN)).toBe(0);
+
+        expect(getImg2ImgValuePercent(0)).toBe(0);
+        expect(getImg2ImgValuePercent(0.05)).toBe(5);
+        expect(getImg2ImgValuePercent(0.7)).toBe(70);
+        expect(getImg2ImgValuePercent(1)).toBe(100);
+        expect(getImg2ImgValuePercent(2)).toBe(100);
+        expect(getImg2ImgValuePercent(-0.1)).toBe(0);
+        expect(getImg2ImgValuePercent(null)).toBe(0);
+      });
+
+      it('should build structured Img2Img section before 画像サイズ and remove legacy 3 param rows', () => {
         const file = { name: 'seed_1993016504.png' };
         const meta = {
           prompt: '1girl',
@@ -727,19 +748,36 @@ describe('Metadata Format Utils', () => {
         };
 
         const extracted = extractMetadataFields(file, meta);
-        expect(extracted.params.img2imgStrength).toBe(0.7);
-        expect(extracted.params.img2imgNoise).toBe(0.05);
-        expect(extracted.params.extraNoiseSeed).toBe(1993016503);
+        expect(extracted.img2img).toEqual({
+          strength: 0.7,
+          noise: 0.05,
+          extraNoiseSeed: 1993016503
+        });
+        expect(formatImg2ImgSummary(extracted.img2img)).toBe(
+          '強度 0.7 / ノイズ 0.05 / 追加ノイズシード 1993016503'
+        );
 
         const sections = buildInspectorSections(extracted);
-        const rawIdx = sections.findIndex(s => s.title === '生成パラメータ (Raw)');
-        expect(rawIdx).toBeGreaterThan(-1);
-        expect(sections[rawIdx + 1]).toEqual({ title: '強度', value: '0.7', isParam: true });
-        expect(sections[rawIdx + 2]).toEqual({ title: 'ノイズ', value: '0.05', isParam: true });
-        expect(sections[rawIdx + 3]).toEqual({ title: '追加ノイズシード', value: '1993016503', isParam: true });
+        const img2imgIdx = sections.findIndex(s => s.title === 'Img2Img');
+        const sizeIdx = sections.findIndex(s => s.title === '画像サイズ');
+        expect(img2imgIdx).toBeGreaterThan(-1);
+        expect(img2imgIdx).toBeLessThan(sizeIdx);
+        expect(sections[img2imgIdx]).toEqual({
+          title: 'Img2Img',
+          isImg2Img: true,
+          strength: 0.7,
+          noise: 0.05,
+          extraNoiseSeed: 1993016503
+        });
+
+        // 二重表示防止のためパラメータ側の3行は削除されていること
+        const titles = sections.map(s => s.title);
+        expect(titles).not.toContain('強度');
+        expect(titles).not.toContain('ノイズ');
+        expect(titles).not.toContain('追加ノイズシード');
       });
 
-      it('should render only 強度 when only strength is present and still work when ImageToImageRequest is combined with VibeTransfer', () => {
+      it('should populate only present Img2Img fields and still work when ImageToImageRequest is combined with VibeTransfer', () => {
         const file = { name: 'img2img_strength_only.png' };
         const meta = {
           prompt: '1girl',
@@ -754,16 +792,21 @@ describe('Metadata Format Utils', () => {
 
         const extracted = extractMetadataFields(file, meta);
         expect(extracted.requestType).toBe('VibeTransfer+ImageToImage');
-        expect(extracted.params.img2imgStrength).toBe(0.55);
-        expect(extracted.params.img2imgNoise).toBeNull();
-        expect(extracted.params.extraNoiseSeed).toBeNull();
+        expect(extracted.img2img).toEqual({
+          strength: 0.55,
+          noise: null,
+          extraNoiseSeed: null
+        });
+        expect(formatImg2ImgSummary(extracted.img2img)).toBe('強度 0.55');
 
         const sections = buildInspectorSections(extracted);
-        const titles = sections.map(s => s.title);
-        expect(titles).toContain('強度');
-        expect(titles).not.toContain('ノイズ');
-        expect(titles).not.toContain('追加ノイズシード');
-        expect(sections.find(s => s.title === '強度')).toEqual({ title: '強度', value: '0.55', isParam: true });
+        expect(sections.find(s => s.title === 'Img2Img')).toEqual({
+          title: 'Img2Img',
+          isImg2Img: true,
+          strength: 0.55,
+          noise: null,
+          extraNoiseSeed: null
+        });
       });
 
       it('should preserve zero numeric values and ignore non-Img2Img requests even when strength key exists', () => {
@@ -779,11 +822,12 @@ describe('Metadata Format Utils', () => {
             }
           }
         );
-        expect(normalExtracted.params.img2imgStrength).toBeNull();
-        expect(normalExtracted.params.img2imgNoise).toBeNull();
-        expect(normalExtracted.params.extraNoiseSeed).toBeNull();
+        expect(normalExtracted.img2img).toBeUndefined();
+        expect(formatImg2ImgSummary(normalExtracted.img2img)).toBeNull();
+        expect(formatImg2ImgSummary({ strength: null, noise: null, extraNoiseSeed: null })).toBeNull();
 
         const normalTitles = buildInspectorSections(normalExtracted).map(s => s.title);
+        expect(normalTitles).not.toContain('Img2Img');
         expect(normalTitles).not.toContain('強度');
         expect(normalTitles).not.toContain('ノイズ');
         expect(normalTitles).not.toContain('追加ノイズシード');
@@ -801,13 +845,19 @@ describe('Metadata Format Utils', () => {
           }
         );
         const zeroSections = buildInspectorSections(zeroNoiseExtracted);
-        expect(zeroSections.find(s => s.title === 'ノイズ')).toEqual({ title: 'ノイズ', value: '0', isParam: true });
-        expect(zeroSections.some(s => s.title === '追加ノイズシード')).toBe(false);
+        expect(zeroSections.find(s => s.title === 'Img2Img')).toEqual({
+          title: 'Img2Img',
+          isImg2Img: true,
+          strength: 0.5,
+          noise: 0,
+          extraNoiseSeed: null
+        });
+        expect(formatImg2ImgSummary(zeroNoiseExtracted.img2img)).toBe('強度 0.5 / ノイズ 0');
       });
     });
 
     describe('Vibe Transfer summary (reference_strength_multiple / reference_information_extracted_multiple)', () => {
-      it('should render only 強さ when information_extracted array is empty (seed 3900526869 shape)', () => {
+      it('should build structured Vibe Transfer section when information_extracted array is empty (seed 3900526869 shape)', () => {
         const file = { name: 'seed_3900526869.png' };
         const meta = {
           prompt: '1girl',
@@ -834,12 +884,12 @@ describe('Metadata Format Utils', () => {
         expect(vibeIdx).toBeLessThan(sizeIdx);
         expect(sections[vibeIdx]).toEqual({
           title: 'Vibe Transfer',
-          value: '強さ 0.6',
-          isText: true
+          isVibeTransfer: true,
+          transfers: [{ strength: 0.6, informationExtracted: null }]
         });
       });
 
-      it('should render multiple Vibe Transfer entries with both 強さ and 情報抽出量 separated by newline', () => {
+      it('should pass multiple Vibe Transfer entries to structured section and keep Diff summary format', () => {
         const file = { name: 'vibe_multi.png' };
         const meta = {
           prompt: '1girl',
@@ -863,8 +913,11 @@ describe('Metadata Format Utils', () => {
         const vibeSection = sections.find(s => s.title === 'Vibe Transfer');
         expect(vibeSection).toEqual({
           title: 'Vibe Transfer',
-          value: '強さ 0.6 / 情報抽出量 1\n強さ 0.3 / 情報抽出量 0.5',
-          isText: true
+          isVibeTransfer: true,
+          transfers: [
+            { strength: 0.6, informationExtracted: 1 },
+            { strength: 0.3, informationExtracted: 0.5 }
+          ]
         });
       });
 
@@ -900,11 +953,15 @@ describe('Metadata Format Utils', () => {
         ])).toBeNull();
       });
 
-      it('should place Precise Reference before Vibe Transfer when both coexist', () => {
-        const file = { name: 'both_pr_and_vibe.png' };
+      it('should order 精密参照 -> Vibe Transfer -> Img2Img before 画像サイズ when all coexist', () => {
+        const file = { name: 'all_three.png' };
         const meta = {
           prompt: '1girl',
           params: {
+            request_type: 'Img2ImgRequest',
+            strength: 0.7,
+            noise: 0.05,
+            extra_noise_seed: 1993016503,
             characterPrompts: [{ prompt: 'blue eyes', uc: '' }],
             director_reference_descriptions: [
               { caption: { base_caption: 'character', char_captions: [] } }
@@ -922,12 +979,14 @@ describe('Metadata Format Utils', () => {
         const charUcIdx = sections.findIndex(s => s.title === 'キャラクター 1 除外したい要素');
         const prIdx = sections.findIndex(s => s.title === '精密参照');
         const vibeIdx = sections.findIndex(s => s.title === 'Vibe Transfer');
+        const img2imgIdx = sections.findIndex(s => s.title === 'Img2Img');
         const sizeIdx = sections.findIndex(s => s.title === '画像サイズ');
 
         expect(charUcIdx).toBeGreaterThan(-1);
         expect(prIdx).toBe(charUcIdx + 1);
         expect(vibeIdx).toBe(prIdx + 1);
-        expect(vibeIdx).toBeLessThan(sizeIdx);
+        expect(img2imgIdx).toBe(vibeIdx + 1);
+        expect(img2imgIdx).toBeLessThan(sizeIdx);
       });
     });
   });

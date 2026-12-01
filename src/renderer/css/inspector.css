@@ -367,6 +367,21 @@
   width: 100%;
 }
 
+.inspector-vibe-transfer-box.has-info-extracted .inspector-precise-ref-strength-label {
+  min-width: 104px;
+}
+
+.inspector-img2img-box .inspector-precise-ref-strength-label {
+  min-width: 76px;
+}
+
+.inspector-img2img-seed-row {
+  font-size: var(--font-size-xs);
+  color: var(--text-color);
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+}
+
 /* インスペクター最下部スペーサー（スクロール終端での余白を確実に確保） */
 .inspector-bottom-spacer {
   height: 20px;

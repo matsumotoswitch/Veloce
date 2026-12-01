@@ -560,4 +560,68 @@ describe('Viewer Metadata Overlay (A-4)', () => {
     expect(items[2].querySelector('.inspector-precise-ref-strength-label')?.textContent).toBe('強度：5');
     expect(items[2].querySelector('.inspector-precise-ref-bar-fill')?.style.width).toBe('100%');
   });
+
+  it('ビューアのメタデータオーバーレイに Vibe Transfer および Img2Img の構造化ボックスが描画されること', async () => {
+    window.veloceAPI.parseMetadata = vi.fn().mockResolvedValue({
+      prompt: '1girl',
+      source: 'NovelAI Diffusion V4.5',
+      params: {
+        request_type: 'Img2ImgRequest',
+        strength: 0.7,
+        noise: 0.05,
+        extra_noise_seed: 1993016503,
+        reference_strength_multiple: [0.6, 0.3],
+        reference_information_extracted_multiple: [1]
+      }
+    });
+
+    toggleMetadataOverlay(true);
+    await updateMetadataOverlay();
+
+    const content = document.getElementById('viewer-metadata-content');
+    const sections = Array.from(content.querySelectorAll('.inspector-section-block'));
+    const findSection = (title) => sections.find(
+      sec => sec.querySelector('.inspector-title-wrapper > span')?.textContent === title
+    );
+
+    // Vibe Transfer ボックス（2件、2件目は情報抽出量なし）
+    const vibeSec = findSection('Vibe Transfer');
+    expect(vibeSec).toBeDefined();
+    expect(vibeSec.querySelector('.diff-copy-btn')).toBeNull();
+    const vibeBox = vibeSec.querySelector('.prompt-look.inspector-vibe-transfer-box');
+    expect(vibeBox).not.toBeNull();
+    const vibeItems = Array.from(vibeBox.querySelectorAll('.inspector-precise-ref-item'));
+    expect(vibeItems).toHaveLength(2);
+    expect(vibeBox.querySelectorAll('.inspector-precise-ref-divider')).toHaveLength(1);
+    expect(vibeItems[0].querySelector('.inspector-precise-ref-heading')?.textContent).toBe('参照 1');
+    const vibeRows0 = Array.from(vibeItems[0].querySelectorAll('.inspector-precise-ref-strength-row'));
+    expect(vibeRows0).toHaveLength(2);
+    expect(vibeRows0[0].querySelector('.inspector-precise-ref-strength-label')?.textContent).toBe('強さ：0.6');
+    expect(vibeRows0[0].querySelector('.inspector-precise-ref-bar-fill')?.style.width).toBe('60%');
+    expect(vibeRows0[1].querySelector('.inspector-precise-ref-strength-label')?.textContent).toBe('情報抽出量：1');
+    expect(vibeRows0[1].querySelector('.inspector-precise-ref-bar-fill')?.style.width).toBe('100%');
+    expect(vibeItems[1].querySelector('.inspector-precise-ref-heading')?.textContent).toBe('参照 2');
+    const vibeRows1 = Array.from(vibeItems[1].querySelectorAll('.inspector-precise-ref-strength-row'));
+    expect(vibeRows1).toHaveLength(1);
+    expect(vibeRows1[0].querySelector('.inspector-precise-ref-strength-label')?.textContent).toBe('強さ：0.3');
+    expect(vibeRows1[0].querySelector('.inspector-precise-ref-bar-fill')?.style.width).toBe('30%');
+
+    // Img2Img ボックス（強度 70% / ノイズ 5% / 追加ノイズシード、旧パラメータ3行は無し）
+    const img2imgSec = findSection('Img2Img');
+    expect(img2imgSec).toBeDefined();
+    expect(img2imgSec.querySelector('.diff-copy-btn')).toBeNull();
+    const img2imgBox = img2imgSec.querySelector('.prompt-look.inspector-img2img-box');
+    expect(img2imgBox).not.toBeNull();
+    const img2imgRows = Array.from(img2imgBox.querySelectorAll('.inspector-precise-ref-strength-row'));
+    expect(img2imgRows).toHaveLength(2);
+    expect(img2imgRows[0].querySelector('.inspector-precise-ref-strength-label')?.textContent).toBe('強度：0.7');
+    expect(img2imgRows[0].querySelector('.inspector-precise-ref-bar-fill')?.style.width).toBe('70%');
+    expect(img2imgRows[1].querySelector('.inspector-precise-ref-strength-label')?.textContent).toBe('ノイズ：0.05');
+    expect(img2imgRows[1].querySelector('.inspector-precise-ref-bar-fill')?.style.width).toBe('5%');
+    expect(img2imgBox.querySelector('.inspector-img2img-seed-row')?.textContent).toBe('追加ノイズシード：1993016503');
+
+    expect(findSection('強度')).toBeUndefined();
+    expect(findSection('ノイズ')).toBeUndefined();
+    expect(findSection('追加ノイズシード')).toBeUndefined();
+  });
 });
