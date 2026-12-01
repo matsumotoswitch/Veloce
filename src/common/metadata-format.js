@@ -108,6 +108,15 @@ const DIRECTOR_REFERENCE_TYPE_LABELS = {
 };
 
 /**
+ * 値が有限数値であればそのまま返し、それ以外は null を返します。
+ * @param {unknown} val
+ * @returns {number|null}
+ */
+function getFiniteNumber(val) {
+  return (typeof val === 'number' && Number.isFinite(val)) ? val : null;
+}
+
+/**
  * 配列の指定インデックスから有限数値を取り出します。欠損・範囲外・非数値の場合は null を返します。
  * @param {unknown} arr
  * @param {number} index
@@ -115,8 +124,7 @@ const DIRECTOR_REFERENCE_TYPE_LABELS = {
  */
 function getFiniteNumberAt(arr, index) {
   if (!Array.isArray(arr) || index < 0 || index >= arr.length) return null;
-  const val = arr[index];
-  return (typeof val === 'number' && Number.isFinite(val)) ? val : null;
+  return getFiniteNumber(arr[index]);
 }
 
 /**
@@ -189,6 +197,62 @@ export function formatDirectorReferencesSummary(directorReferences) {
 }
 
 /**
+ * NovelAI Vibe Transfer の並行配列から参照強さの要約配列を抽出します。
+ * reference_strength_multiple が非空配列のときのみ配列を返し、それ以外は null を返します。
+ * @param {object} params
+ * @returns {Array<{strength: number|null, informationExtracted: number|null}>|null}
+ */
+function extractVibeTransfers(params) {
+  if (!params || !Array.isArray(params.reference_strength_multiple) || params.reference_strength_multiple.length === 0) {
+    return null;
+  }
+
+  const strengths = params.reference_strength_multiple;
+  const infoExtracted = params.reference_information_extracted_multiple;
+
+  const transfers = [];
+  for (let i = 0; i < strengths.length; i++) {
+    transfers.push({
+      strength: getFiniteNumberAt(strengths, i),
+      informationExtracted: getFiniteNumberAt(infoExtracted, i)
+    });
+  }
+  return transfers;
+}
+
+/**
+ * Vibe Transfer の抽出結果を表示用の複数行要約テキストに整形します。
+ * 1件につき1行とし、null でない数値のみを並べます。両方 null の要素は行自体を出力しません。
+ * @param {Array<{strength: number|null, informationExtracted: number|null}>|null|undefined} vibeTransfers
+ * @returns {string|null}
+ */
+export function formatVibeTransfersSummary(vibeTransfers) {
+  if (!Array.isArray(vibeTransfers) || vibeTransfers.length === 0) {
+    return null;
+  }
+
+  const lines = [];
+  for (let i = 0; i < vibeTransfers.length; i++) {
+    const item = vibeTransfers[i];
+    if (!item || typeof item !== 'object') continue;
+
+    const metrics = [];
+    if (typeof item.strength === 'number' && Number.isFinite(item.strength)) {
+      metrics.push(`強さ ${formatMetadataNumber(item.strength)}`);
+    }
+    if (typeof item.informationExtracted === 'number' && Number.isFinite(item.informationExtracted)) {
+      metrics.push(`情報抽出量 ${formatMetadataNumber(item.informationExtracted)}`);
+    }
+
+    if (metrics.length > 0) {
+      lines.push(metrics.join(' / '));
+    }
+  }
+
+  return lines.length > 0 ? lines.join('\n') : null;
+}
+
+/**
  * 画像ファイルとメタデータからインスペクター/Diff共通の構造を抽出します。
  * @param {object} file
  * @param {object} meta
@@ -196,7 +260,9 @@ export function formatDirectorReferencesSummary(directorReferences) {
  */
 export function extractMetadataFields(file, meta = {}) {
   const p = meta.params || {};
-  let requestType = p.request_type || null;
+  const rawRequestType = p.request_type || null;
+  const isImg2ImgRequest = rawRequestType === 'Img2ImgRequest' || rawRequestType === 'ImageToImageRequest';
+  let requestType = rawRequestType;
 
   const isVibeTransfer =
     (Array.isArray(p.reference_information_extracted_multiple) && p.reference_information_extracted_multiple.length > 0) ||
@@ -293,6 +359,11 @@ export function extractMetadataFields(file, meta = {}) {
   const directorReferences = extractDirectorReferences(p);
   if (directorReferences) {
     data.directorReferences = directorReferences;
+  }
+
+  const vibeTransfers = extractVibeTransfers(p);
+  if (vibeTransfers) {
+    data.vibeTransfers = vibeTransfers;
   }
 
   const apCharPrompts = (ap && ap.prompt && Array.isArray(ap.prompt.char_captions)) ? ap.prompt.char_captions : null;
@@ -409,7 +480,10 @@ export function extractMetadataFields(file, meta = {}) {
     scale: p.scale ?? file.scale ?? null,
     cfg_rescale: p.cfg_rescale ?? file.cfg_rescale ?? null,
     uncond_scale: p.uncond_scale ?? file.uncond_scale ?? null,
-    rawParameters: p.rawParameters ?? file.rawParameters ?? null
+    rawParameters: p.rawParameters ?? file.rawParameters ?? null,
+    img2imgStrength: isImg2ImgRequest ? getFiniteNumber(p.strength) : null,
+    img2imgNoise: isImg2ImgRequest ? getFiniteNumber(p.noise) : null,
+    extraNoiseSeed: isImg2ImgRequest ? getFiniteNumber(p.extra_noise_seed) : null
   };
 
   data.width = w || null;
@@ -535,6 +609,13 @@ export function buildInspectorSections(data) {
     }
   }
 
+  if (Array.isArray(data.vibeTransfers) && data.vibeTransfers.length > 0) {
+    const vibeTransferSummary = formatVibeTransfersSummary(data.vibeTransfers);
+    if (vibeTransferSummary) {
+      sections.push({ title: 'Vibe Transfer', value: vibeTransferSummary, isText: true });
+    }
+  }
+
   if (data.params.title) {
     sections.push({ title: 'タイトル', value: data.params.title, isParam: true, copyable: true });
   }
@@ -567,6 +648,16 @@ export function buildInspectorSections(data) {
     { title: '除外したい要素の強さ', value: data.params.uncond_scale, isParam: true },
     { title: '生成パラメータ (Raw)', value: data.params.rawParameters, isRaw: true }
   );
+
+  if (typeof data.params.img2imgStrength === 'number' && Number.isFinite(data.params.img2imgStrength)) {
+    sections.push({ title: '強度', value: formatMetadataNumber(data.params.img2imgStrength), isParam: true });
+  }
+  if (typeof data.params.img2imgNoise === 'number' && Number.isFinite(data.params.img2imgNoise)) {
+    sections.push({ title: 'ノイズ', value: formatMetadataNumber(data.params.img2imgNoise), isParam: true });
+  }
+  if (typeof data.params.extraNoiseSeed === 'number' && Number.isFinite(data.params.extraNoiseSeed)) {
+    sections.push({ title: '追加ノイズシード', value: String(data.params.extraNoiseSeed), isParam: true });
+  }
 
   // キャラクター位置指定データが存在する場合、各種パラメータの下に「位置」セクションを追加
   if (data.charPositions && data.charPositions.length > 0) {
