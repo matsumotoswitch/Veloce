@@ -297,6 +297,76 @@
   color: var(--text-color);
   flex: 1;
 }
+
+/* --- 精密参照 (Precise Reference) ボックス --- */
+.inspector-precise-ref-box {
+  display: flex;
+  flex-direction: column;
+  max-height: none;
+  overflow: visible;
+}
+
+.inspector-precise-ref-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.inspector-precise-ref-heading {
+  font-weight: 700;
+  font-size: var(--font-size-sm);
+  color: var(--text-color);
+  line-height: 1.4;
+}
+
+.inspector-precise-ref-box .inspector-precise-ref-costume {
+  display: inline-flex;
+  align-items: center;
+  margin: 0;
+  font-size: var(--font-size-xs);
+  color: var(--text-color);
+  cursor: default;
+  pointer-events: none;
+  user-select: none;
+  line-height: 1.4;
+}
+
+.inspector-precise-ref-strength-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.inspector-precise-ref-strength-label {
+  font-size: var(--font-size-xs);
+  color: var(--text-color);
+  white-space: nowrap;
+  flex-shrink: 0;
+  min-width: 66px;
+  font-variant-numeric: tabular-nums;
+}
+
+.inspector-precise-ref-bar-track {
+  flex: 1;
+  height: 6px;
+  border-radius: var(--radius-xs);
+  background-color: rgba(var(--overlay-rgb), 0.12);
+  overflow: hidden;
+}
+
+.inspector-precise-ref-bar-fill {
+  height: 100%;
+  background-color: var(--accent-color);
+  border-radius: var(--radius-xs);
+}
+
+.inspector-precise-ref-divider {
+  border: none;
+  border-top: 1px solid var(--border-color);
+  margin: 8px 0;
+  width: 100%;
+}
+
 /* インスペクター最下部スペーサー（スクロール終端での余白を確実に確保） */
 .inspector-bottom-spacer {
   height: 20px;

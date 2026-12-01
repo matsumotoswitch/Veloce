@@ -8,6 +8,8 @@ import {
   extractMetadataFields,
   buildInspectorSections,
   formatDirectorReferencesSummary,
+  getDirectorReferencePresentation,
+  getDirectorReferenceStrengthPercent,
   formatVibeTransfersSummary
 } from '../src/common/metadata-format.js';
 
@@ -543,7 +545,31 @@ describe('Metadata Format Utils', () => {
     });
 
     describe('Precise Reference (NovelAI V5 director_reference_*)', () => {
-      it('should extract style + costume sample and build Precise Reference section', () => {
+      it('should map all 6 known base_caption values and unknown values via getDirectorReferencePresentation', () => {
+        expect(getDirectorReferencePresentation('character')).toEqual({ label: 'キャラクター', costume: false });
+        expect(getDirectorReferencePresentation('character&style')).toEqual({ label: 'キャラクター&絵柄', costume: false });
+        expect(getDirectorReferencePresentation('character_mainoutfit')).toEqual({ label: 'キャラクター', costume: true });
+        expect(getDirectorReferencePresentation('character&style_anyoutfit')).toEqual({ label: 'キャラクター&絵柄', costume: true });
+        expect(getDirectorReferencePresentation('style')).toEqual({ label: 'スタイル', costume: null });
+        expect(getDirectorReferencePresentation('costume')).toEqual({ label: 'コスチューム', costume: null });
+        expect(getDirectorReferencePresentation('pose')).toEqual({ label: 'pose', costume: null });
+        expect(getDirectorReferencePresentation('')).toEqual({ label: 'unknown', costume: null });
+        expect(getDirectorReferencePresentation(null)).toEqual({ label: 'unknown', costume: null });
+      });
+
+      it('should calculate strength bar percentage on a 0-5 scale with clamping', () => {
+        expect(getDirectorReferenceStrengthPercent(0)).toBe(0);
+        expect(getDirectorReferenceStrengthPercent(0.1)).toBe(2);
+        expect(getDirectorReferenceStrengthPercent(1)).toBe(20);
+        expect(getDirectorReferenceStrengthPercent(2.5)).toBe(50);
+        expect(getDirectorReferenceStrengthPercent(5)).toBe(100);
+        expect(getDirectorReferenceStrengthPercent(6)).toBe(100);
+        expect(getDirectorReferenceStrengthPercent(-0.5)).toBe(0);
+        expect(getDirectorReferenceStrengthPercent(null)).toBe(0);
+        expect(getDirectorReferenceStrengthPercent(Number.NaN)).toBe(0);
+      });
+
+      it('should extract style + costume sample and build structured 精密参照 section', () => {
         const file = { name: 'seed_598029184.png' };
         const meta = {
           prompt: '1girl',
@@ -567,16 +593,16 @@ describe('Metadata Format Utils', () => {
         ]);
 
         const sections = buildInspectorSections(extracted);
-        const prIdx = sections.findIndex(s => s.title === 'Precise Reference');
+        const prIdx = sections.findIndex(s => s.title === '精密参照');
         const sizeIdx = sections.findIndex(s => s.title === '画像サイズ');
         expect(prIdx).toBeGreaterThan(-1);
         expect(prIdx).toBeLessThan(sizeIdx);
+        expect(sections[prIdx]).toEqual({
+          title: '精密参照',
+          isPreciseReference: true,
+          references: extracted.directorReferences
+        });
         expect(sections[prIdx].copyable).toBeUndefined();
-        expect(sections[prIdx].isText).toBe(true);
-        expect(sections[prIdx].value).toBe(
-          'スタイル（style）: 強さ 0.8 / 第2強さ 0 / 情報抽出量 1\n' +
-          'コスチューム（costume）: 強さ 1 / 第2強さ 0.25 / 情報抽出量 0.9'
-        );
       });
 
       it('should extract character + costume sample accurately', () => {
@@ -648,7 +674,8 @@ describe('Metadata Format Utils', () => {
         expect(extracted.requestType).toBeNull();
 
         const sections = buildInspectorSections(extracted);
-        expect(sections.some(s => s.title === 'Precise Reference')).toBe(false);
+        expect(sections.some(s => s.title === '精密参照')).toBe(false);
+        expect(sections.some(s => s.isPreciseReference)).toBe(false);
       });
 
       it('should tolerate mismatched array lengths, missing numbers, and unknown types without throwing', () => {
@@ -893,7 +920,7 @@ describe('Metadata Format Utils', () => {
         const extracted = extractMetadataFields(file, meta);
         const sections = buildInspectorSections(extracted);
         const charUcIdx = sections.findIndex(s => s.title === 'キャラクター 1 除外したい要素');
-        const prIdx = sections.findIndex(s => s.title === 'Precise Reference');
+        const prIdx = sections.findIndex(s => s.title === '精密参照');
         const vibeIdx = sections.findIndex(s => s.title === 'Vibe Transfer');
         const sizeIdx = sections.findIndex(s => s.title === '画像サイズ');
 

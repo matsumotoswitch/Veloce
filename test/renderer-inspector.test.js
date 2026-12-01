@@ -353,42 +353,97 @@ describe('renderer-inspector.js', () => {
       delete window.veloceAPI;
     });
 
-    it('should render Precise Reference section as multiline plain text without tag chips or copy button', async () => {
+    it('should render 精密参照 section with structured items, costume checkboxes, strength bars, and dividers without copy button', async () => {
       window.veloceAPI = {
         parseMetadata: vi.fn().mockResolvedValue({
           prompt: '1girl',
           source: 'NovelAI Diffusion V5',
           params: {
             director_reference_descriptions: [
+              { caption: { base_caption: 'character&style', char_captions: [] } },
+              { caption: { base_caption: 'character&style_anyoutfit', char_captions: [] } },
+              { caption: { base_caption: 'character_mainoutfit', char_captions: [] } },
               { caption: { base_caption: 'character', char_captions: [] } },
-              { caption: { base_caption: 'costume', char_captions: [] } }
+              { caption: { base_caption: 'style', char_captions: [] } },
+              { caption: { base_caption: 'costume', char_captions: [] } },
+              { caption: { base_caption: 'pose', char_captions: [] } }
             ],
-            director_reference_strengths: [1, 0.8],
-            director_reference_secondary_strengths: [0, 0.2],
-            director_reference_information_extracted: [1, 0.9]
+            director_reference_strengths: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, null],
+            director_reference_secondary_strengths: [0, 0, 0, 0, 0, 0, 0],
+            director_reference_information_extracted: [1, 1, 1, 1, 1, 1, 1]
           }
         })
       };
 
-      await renderMetadata({ path: 'C:\\test\\pr.jpg', width: 832, height: 1216 });
+      await renderMetadata({ path: 'C:\\test\\seed_780235799.png', width: 832, height: 1216 });
 
       const container = document.getElementById('inspector-content');
       const sections = Array.from(container.querySelectorAll('.inspector-section-block'));
       const prSec = sections.find(
-        sec => sec.querySelector('.inspector-title-wrapper > span')?.textContent === 'Precise Reference'
+        sec => sec.querySelector('.inspector-title-wrapper > span')?.textContent === '精密参照'
       );
       expect(prSec).toBeDefined();
 
-      // コピーボタンは非表示、タグチップ化せず text-box で改行を保持して表示されること
+      // コピーボタンは非表示、タグチップは含まれないこと
       const copyWrapper = prSec.querySelector('.inspector-copy-wrapper');
       expect(copyWrapper.style.display).toBe('none');
-      const box = prSec.querySelector('.prompt-look.text-box');
+      const box = prSec.querySelector('.prompt-look.inspector-precise-ref-box');
       expect(box).not.toBeNull();
       expect(box.querySelector('.diff-tag')).toBeNull();
-      expect(box.textContent).toBe(
-        'キャラクター（character）: 強さ 1 / 第2強さ 0 / 情報抽出量 1\n' +
-        'コスチューム（costume）: 強さ 0.8 / 第2強さ 0.2 / 情報抽出量 0.9'
-      );
+
+      // 参照7件に対し区切り線は件数-1（6本）であること
+      const items = Array.from(box.querySelectorAll('.inspector-precise-ref-item'));
+      const dividers = Array.from(box.querySelectorAll('.inspector-precise-ref-divider'));
+      expect(items).toHaveLength(7);
+      expect(dividers).toHaveLength(6);
+
+      const expected = [
+        { label: 'キャラクター&絵柄', costume: false, strength: '強度：0.1', width: '2%' },
+        { label: 'キャラクター&絵柄', costume: true, strength: '強度：0.2', width: '4%' },
+        { label: 'キャラクター', costume: true, strength: '強度：0.3', width: '6%' },
+        { label: 'キャラクター', costume: false, strength: '強度：0.4', width: '8%' },
+        { label: 'スタイル', costume: null, strength: '強度：0.5', width: '10%' },
+        { label: 'コスチューム', costume: null, strength: '強度：0.6', width: '12%' },
+        { label: 'pose', costume: null, strength: '強度：―', width: '0%' }
+      ];
+
+      items.forEach((item, idx) => {
+        const exp = expected[idx];
+        expect(item.querySelector('.inspector-precise-ref-heading')?.textContent).toBe(exp.label);
+
+        const costumeRow = item.querySelector('.inspector-precise-ref-costume');
+        if (exp.costume === null) {
+          expect(costumeRow).toBeNull();
+        } else {
+          expect(costumeRow).not.toBeNull();
+          expect(costumeRow.classList.contains('custom-checkbox-wrapper')).toBe(true);
+          const cb = costumeRow.querySelector('input[type="checkbox"]');
+          expect(cb).not.toBeNull();
+          expect(cb.disabled).toBe(true);
+          expect(cb.checked).toBe(exp.costume);
+          expect(costumeRow.querySelector('.custom-checkbox')).not.toBeNull();
+          expect(costumeRow.querySelector('.inspector-precise-ref-costume-label')?.textContent).toBe('衣装');
+        }
+
+        expect(item.querySelector('.inspector-precise-ref-strength-label')?.textContent).toBe(exp.strength);
+        expect(item.querySelector('.inspector-precise-ref-bar-fill')?.style.width).toBe(exp.width);
+      });
+
+      // 通常生成画像では「精密参照」セクションが表示されないこと
+      window.veloceAPI.parseMetadata = vi.fn().mockResolvedValue({
+        prompt: '1girl',
+        source: 'NovelAI Diffusion V5',
+        params: {
+          director_reference_descriptions: null,
+          director_reference_strengths: null
+        }
+      });
+      await renderMetadata({ path: 'C:\\test\\normal.png', width: 832, height: 1216 });
+      const normalSections = Array.from(container.querySelectorAll('.inspector-section-block'))
+        .filter(sec => sec.style.display !== 'none');
+      expect(
+        normalSections.some(sec => sec.querySelector('.inspector-title-wrapper > span')?.textContent === '精密参照')
+      ).toBe(false);
 
       delete window.veloceAPI;
     });

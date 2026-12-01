@@ -8,7 +8,10 @@ import {
 import {
   extractMetadataFields,
   parsePromptTags,
-  buildInspectorSections
+  buildInspectorSections,
+  formatMetadataNumber,
+  getDirectorReferencePresentation,
+  getDirectorReferenceStrengthPercent
 } from '../common/metadata-format.js';
 
 /**
@@ -1193,6 +1196,81 @@ function createInspectorSectionElement(title, value, isParam = false, isRaw = fa
       box.appendChild(mapWrapper);
       box.appendChild(coordsContainer);
     }
+  } else if (sectionObj && sectionObj.isPreciseReference && Array.isArray(sectionObj.references)) {
+    box.className = 'prompt-look inspector-precise-ref-box';
+
+    const frag = document.createDocumentFragment();
+    const refs = sectionObj.references;
+    let renderedCount = 0;
+
+    for (let i = 0; i < refs.length; i++) {
+      const ref = refs[i];
+      if (!ref || typeof ref !== 'object') continue;
+
+      if (renderedCount > 0) {
+        const divider = document.createElement('hr');
+        divider.className = 'inspector-precise-ref-divider';
+        frag.appendChild(divider);
+      }
+      renderedCount++;
+
+      const pres = getDirectorReferencePresentation(ref.type);
+      const itemEl = document.createElement('div');
+      itemEl.className = 'inspector-precise-ref-item';
+
+      const headingEl = document.createElement('div');
+      headingEl.className = 'inspector-precise-ref-heading';
+      headingEl.textContent = pres.label;
+      itemEl.appendChild(headingEl);
+
+      if (pres.costume !== null) {
+        const costumeRow = document.createElement('label');
+        costumeRow.className = 'custom-checkbox-wrapper inspector-precise-ref-costume';
+
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.className = 'inspector-precise-ref-checkbox';
+        checkbox.disabled = true;
+        checkbox.checked = pres.costume === true;
+
+        const customBox = document.createElement('span');
+        customBox.className = 'custom-checkbox';
+        customBox.setAttribute('aria-hidden', 'true');
+
+        const costumeText = document.createElement('span');
+        costumeText.className = 'checkbox-label inspector-precise-ref-costume-label';
+        costumeText.textContent = '衣装';
+
+        costumeRow.appendChild(checkbox);
+        costumeRow.appendChild(customBox);
+        costumeRow.appendChild(costumeText);
+        itemEl.appendChild(costumeRow);
+      }
+
+      const strengthRow = document.createElement('div');
+      strengthRow.className = 'inspector-precise-ref-strength-row';
+
+      const hasStrength = typeof ref.strength === 'number' && Number.isFinite(ref.strength);
+      const strengthLabel = document.createElement('span');
+      strengthLabel.className = 'inspector-precise-ref-strength-label';
+      strengthLabel.textContent = hasStrength ? `強度：${formatMetadataNumber(ref.strength)}` : '強度：―';
+
+      const barTrack = document.createElement('div');
+      barTrack.className = 'inspector-precise-ref-bar-track';
+
+      const barFill = document.createElement('div');
+      barFill.className = 'inspector-precise-ref-bar-fill';
+      barFill.style.width = `${getDirectorReferenceStrengthPercent(ref.strength)}%`;
+
+      barTrack.appendChild(barFill);
+      strengthRow.appendChild(strengthLabel);
+      strengthRow.appendChild(barTrack);
+      itemEl.appendChild(strengthRow);
+
+      frag.appendChild(itemEl);
+    }
+
+    box.appendChild(frag);
   } else if (isRaw || (sectionObj && sectionObj.isText)) {
     box.className = (sectionObj && sectionObj.isText) ? 'prompt-look text-box' : 'prompt-look raw-box';
     box.textContent = String(value);
@@ -1311,7 +1389,13 @@ export async function updateMetadataOverlay() {
     const sections = buildInspectorSections(data);
 
     // 有効な値を持つセクションを抽出
-    const visibleSections = sections.filter(s => s && s.value !== null && s.value !== undefined && s.value !== '' && s.value !== '-');
+    const visibleSections = sections.filter(s => {
+      if (!s) return false;
+      if (s.isPreciseReference) {
+        return Array.isArray(s.references) && s.references.length > 0;
+      }
+      return s.value !== null && s.value !== undefined && s.value !== '' && s.value !== '-';
+    });
 
     if (visibleSections.length === 0) {
       contentEl.innerHTML = '<div class="viewer-meta-empty">メタデータが見つかりません</div>';

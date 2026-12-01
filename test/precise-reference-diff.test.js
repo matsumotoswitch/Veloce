@@ -22,7 +22,7 @@ describe('Precise Reference in Diff Modal (v1.20.0 Item 5 Step 2)', () => {
     const sections = Array.from(container.querySelectorAll('.diff-section'));
     return sections.filter(sec => {
       const titleSpan = sec.querySelector('h3 > span > span');
-      return titleSpan && titleSpan.textContent === 'Precise Reference';
+      return titleSpan && titleSpan.textContent === '精密参照';
     });
   };
 

@@ -182,7 +182,7 @@ export function showDiffModal(file1, file2, meta1 = {}, meta2 = {}, uiInstance =
   const preciseRef1 = formatDirectorReferencesSummary(d1.directorReferences);
   const preciseRef2 = formatDirectorReferencesSummary(d2.directorReferences);
   if (preciseRef1 || preciseRef2) {
-    contentHtml += renderSideBySideSection('Precise Reference', preciseRef1, preciseRef2, true);
+    contentHtml += renderSideBySideSection('精密参照', preciseRef1, preciseRef2, true);
   }
 
   const vibeTransfer1 = formatVibeTransfersSummary(d1.vibeTransfers);

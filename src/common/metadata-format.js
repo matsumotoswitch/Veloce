@@ -107,6 +107,44 @@ const DIRECTOR_REFERENCE_TYPE_LABELS = {
   costume: 'コスチューム'
 };
 
+const DIRECTOR_REFERENCE_PRESENTATION = {
+  character: { label: 'キャラクター', costume: false },
+  'character&style': { label: 'キャラクター&絵柄', costume: false },
+  character_mainoutfit: { label: 'キャラクター', costume: true },
+  'character&style_anyoutfit': { label: 'キャラクター&絵柄', costume: true },
+  style: { label: 'スタイル', costume: null },
+  costume: { label: 'コスチューム', costume: null }
+};
+
+export const DIRECTOR_REFERENCE_MAX_STRENGTH = 5;
+
+/**
+ * Precise Reference の強度（0〜5）をバー表示用の割合（0〜100%）に変換します。
+ * null・非数値は 0 を返し、範囲外は 0〜100 にクランプします。
+ * @param {unknown} strength
+ * @returns {number}
+ */
+export function getDirectorReferenceStrengthPercent(strength) {
+  if (typeof strength !== 'number' || !Number.isFinite(strength)) return 0;
+  const clamped = Math.max(0, Math.min(DIRECTOR_REFERENCE_MAX_STRENGTH, strength));
+  return Math.round((clamped / DIRECTOR_REFERENCE_MAX_STRENGTH) * 10000) / 100;
+}
+
+/**
+ * Precise Reference の種類文字列（base_caption）をインスペクター表示用の見出しと衣装チェック状態へ変換します。
+ * 衣装チェック状態は チェックあり=true、未チェック=false、チェックボックス行なし=null を返します。
+ * @param {unknown} type
+ * @returns {{ label: string, costume: boolean|null }}
+ */
+export function getDirectorReferencePresentation(type) {
+  const rawType = (typeof type === 'string' && type.trim()) ? type.trim() : 'unknown';
+  const entry = DIRECTOR_REFERENCE_PRESENTATION[rawType.toLowerCase()];
+  if (entry) {
+    return { label: entry.label, costume: entry.costume };
+  }
+  return { label: rawType, costume: null };
+}
+
 /**
  * 値が有限数値であればそのまま返し、それ以外は null を返します。
  * @param {unknown} val
@@ -603,10 +641,11 @@ export function buildInspectorSections(data) {
   });
 
   if (Array.isArray(data.directorReferences) && data.directorReferences.length > 0) {
-    const preciseRefSummary = formatDirectorReferencesSummary(data.directorReferences);
-    if (preciseRefSummary) {
-      sections.push({ title: 'Precise Reference', value: preciseRefSummary, isText: true });
-    }
+    sections.push({
+      title: '精密参照',
+      isPreciseReference: true,
+      references: data.directorReferences
+    });
   }
 
   if (Array.isArray(data.vibeTransfers) && data.vibeTransfers.length > 0) {

@@ -499,4 +499,65 @@ describe('Viewer Metadata Overlay (A-4)', () => {
 
     applyViewerTheme('dark');
   });
+
+  it('ビューアのメタデータオーバーレイに「精密参照」ボックスがカスタムチェックボックス付きで描画されること', async () => {
+    window.veloceAPI.parseMetadata = vi.fn().mockResolvedValue({
+      prompt: '1girl',
+      source: 'NovelAI Diffusion V5',
+      params: {
+        director_reference_descriptions: [
+          { caption: { base_caption: 'character_mainoutfit', char_captions: [] } },
+          { caption: { base_caption: 'character&style', char_captions: [] } },
+          { caption: { base_caption: 'costume', char_captions: [] } }
+        ],
+        director_reference_strengths: [0.3, 1, 5],
+        director_reference_secondary_strengths: [0, 0, 0],
+        director_reference_information_extracted: [1, 1, 1]
+      }
+    });
+
+    toggleMetadataOverlay(true);
+    await updateMetadataOverlay();
+
+    const content = document.getElementById('viewer-metadata-content');
+    const sections = Array.from(content.querySelectorAll('.inspector-section-block'));
+    const prSec = sections.find(
+      sec => sec.querySelector('.inspector-title-wrapper > span')?.textContent === '精密参照'
+    );
+    expect(prSec).toBeDefined();
+    expect(prSec.querySelector('.diff-copy-btn')).toBeNull();
+
+    const box = prSec.querySelector('.prompt-look.inspector-precise-ref-box');
+    expect(box).not.toBeNull();
+
+    const items = Array.from(box.querySelectorAll('.inspector-precise-ref-item'));
+    const dividers = Array.from(box.querySelectorAll('.inspector-precise-ref-divider'));
+    expect(items).toHaveLength(3);
+    expect(dividers).toHaveLength(2);
+
+    // 1件目: character_mainoutfit -> キャラクター / 衣装チェック済み / カスタムチェックボックス使用 / 強度 0.3 (最大5で6%)
+    expect(items[0].querySelector('.inspector-precise-ref-heading')?.textContent).toBe('キャラクター');
+    const row0 = items[0].querySelector('.custom-checkbox-wrapper.inspector-precise-ref-costume');
+    expect(row0).not.toBeNull();
+    expect(row0.querySelector('.custom-checkbox')).not.toBeNull();
+    const cb0 = row0.querySelector('input[type="checkbox"]');
+    expect(cb0.disabled).toBe(true);
+    expect(cb0.checked).toBe(true);
+    expect(items[0].querySelector('.inspector-precise-ref-strength-label')?.textContent).toBe('強度：0.3');
+    expect(items[0].querySelector('.inspector-precise-ref-bar-fill')?.style.width).toBe('6%');
+
+    // 2件目: character&style -> キャラクター&絵柄 / 衣装未チェック / 強度 1 (最大5で20%)
+    expect(items[1].querySelector('.inspector-precise-ref-heading')?.textContent).toBe('キャラクター&絵柄');
+    const cb1 = items[1].querySelector('.custom-checkbox-wrapper input[type="checkbox"]');
+    expect(cb1.disabled).toBe(true);
+    expect(cb1.checked).toBe(false);
+    expect(items[1].querySelector('.inspector-precise-ref-strength-label')?.textContent).toBe('強度：1');
+    expect(items[1].querySelector('.inspector-precise-ref-bar-fill')?.style.width).toBe('20%');
+
+    // 3件目: costume -> コスチューム / 衣装行なし / 強度 5 (最大5で100%)
+    expect(items[2].querySelector('.inspector-precise-ref-heading')?.textContent).toBe('コスチューム');
+    expect(items[2].querySelector('.inspector-precise-ref-costume')).toBeNull();
+    expect(items[2].querySelector('.inspector-precise-ref-strength-label')?.textContent).toBe('強度：5');
+    expect(items[2].querySelector('.inspector-precise-ref-bar-fill')?.style.width).toBe('100%');
+  });
 });
