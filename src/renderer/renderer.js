@@ -50,6 +50,7 @@ import {
   updateSmartFolderRowUI,
   showEditSmartFolderModal,
   showEditFavoriteModal,
+  openCacheSettingsModal,
   initModalHandlers,
   handleModalEscapeKey
 } from './renderer-dialogs.js';
@@ -2793,93 +2794,64 @@ window.addEventListener('DOMContentLoaded', async () => {
     });
   }
 
-  if (uiManager.elements.openCacheBtn) {
-    uiManager.elements.openCacheBtn.innerHTML = UIManager.ICONS.FOLDER_OPEN;
-    let openCacheText = 'キャッシュフォルダを開く';
-    uiManager.bindTooltip(uiManager.elements.openCacheBtn, () => openCacheText, {
-      onMouseEnter: async () => {
-        if (window.veloceAPI.getCacheInfo) {
-          const info = await window.veloceAPI.getCacheInfo();
-          if (info && info.path) {
-            openCacheText = `キャッシュフォルダを開く\nパス: ${info.path}`;
-            if (uiManager.isTooltipVisible) {
-              uiManager.showCustomTooltip(openCacheText, uiManager.lastMouseX, uiManager.lastMouseY);
-            }
-          }
-        }
-      }
-    });
-    uiManager.elements.openCacheBtn.addEventListener('click', () => {
-      uiManager.applyGlowEffect(uiManager.elements.openCacheBtn);
+  const handleOpenCacheFolder = () => {
+    if (window.veloceAPI && window.veloceAPI.openCacheFolder) {
       window.veloceAPI.openCacheFolder();
-      uiManager.hideCustomTooltip();
-    });
-  }
+    }
+  };
 
-  if (uiManager.elements.clearCacheBtn) {
-    uiManager.elements.clearCacheBtn.innerHTML = UIManager.ICONS.FLAME;
-    let clearCacheText = 'キャッシュを削除';
-    uiManager.bindTooltip(uiManager.elements.clearCacheBtn, () => clearCacheText, {
-      onMouseEnter: async () => {
-        if (window.veloceAPI.getCacheInfo) {
-          const info = await window.veloceAPI.getCacheInfo();
-          if (info) {
-            const sizeMB = (info.totalSizeBytes / (1024 * 1024)).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-            clearCacheText = `キャッシュを削除\n合計サイズ: ${sizeMB} MB`;
-            if (uiManager.isTooltipVisible) {
-              uiManager.showCustomTooltip(clearCacheText, uiManager.lastMouseX, uiManager.lastMouseY);
-            }
-          }
-        }
+  const handleClearCache = async () => {
+    const isConfirmed = await uiManager.showConfirm('すべてのキャッシュを削除しますか？\nこの操作は元に戻せません。');
+    if (isConfirmed) {
+      uiManager.showToast('キャッシュを削除しています', 0, 'cache-clear', 'info');
+      try {
+        await window.veloceAPI.clearCache();
+        cleanupContext();
+        resetThumbnailPreloader();
+        await refreshFileList();
+        uiManager.showToast('すべてのキャッシュを削除しました。', 3000, 'cache-clear', 'success');
+      } catch (err) {
+        console.error('Failed to clear cache:', err);
+        uiManager.showToast('キャッシュの削除に失敗しました。', 3000, 'cache-clear', 'error');
       }
-    });
-    uiManager.elements.clearCacheBtn.addEventListener('click', async () => {
-      uiManager.applyGlowEffect(uiManager.elements.clearCacheBtn);
-      uiManager.hideCustomTooltip();
-      const isConfirmed = await uiManager.showConfirm('すべてのキャッシュを削除しますか？\nこの操作は元に戻せません。');
-      if (isConfirmed) {
-        uiManager.showToast('キャッシュを削除しています', 0, 'cache-clear', 'info');
-        try {
-          await window.veloceAPI.clearCache();
-          cleanupContext();
-          resetThumbnailPreloader();
-          await refreshFileList();
-          uiManager.showToast('すべてのキャッシュを削除しました。', 3000, 'cache-clear', 'success');
-        } catch (err) {
-          console.error("Failed to clear cache:", err);
-          uiManager.showToast('キャッシュの削除に失敗しました。', 3000, 'cache-clear', 'error');
-        }
-      }
-    });
-  }
+    }
+  };
 
-  if (uiManager.elements.auditCacheBtn) {
-    uiManager.elements.auditCacheBtn.innerHTML = UIManager.ICONS.DATABASE_ZAP;
-    uiManager.bindTooltip(uiManager.elements.auditCacheBtn, 'キャッシュの精査と修復');
-    uiManager.elements.auditCacheBtn.addEventListener('click', async () => {
-      uiManager.applyGlowEffect(uiManager.elements.auditCacheBtn);
-      uiManager.hideCustomTooltip();
-      const isConfirmed = await uiManager.showConfirm('キャッシュの精査と修復を実行しますか？\n\n・存在しないファイルのキャッシュ削除\n・欠損メタデータやサムネイルの再生成\n\n上記が行われます。件数によっては\n非常に時間がかかる場合があります。');
-      if (isConfirmed) {
-        let unlisten = null;
-        try {
-          unlisten = await window.__TAURI__.event.listen('audit-progress', (event) => {
-            const p = event.payload;
-            uiManager.showToast(`キャッシュ精査中... ${p.current} / ${p.total}\n削除: ${p.deleted} | 修復: ${p.fixed}`, 0, 'cache-audit', 'info');
-          });
-          uiManager.showToast('キャッシュの精査を開始しました...', 0, 'cache-audit', 'info');
-          
-          const invoke = window.__TAURI__.invoke || (window.__TAURI__.tauri && window.__TAURI__.tauri.invoke) || (window.__TAURI__.core && window.__TAURI__.core.invoke);
-          await invoke('audit_cache');
-          
-          uiManager.showToast('キャッシュの精査と修復が完了しました！', 3000, 'cache-audit', 'success');
-        } catch (err) {
-          console.error("Failed to audit cache:", err);
-          uiManager.showToast('キャッシュの精査中にエラーが発生しました。', 3000, 'cache-audit', 'error');
-        } finally {
-          if (unlisten) unlisten();
-        }
+  const handleAuditCache = async () => {
+    const isConfirmed = await uiManager.showConfirm('キャッシュの精査と修復を実行しますか？\n\n・存在しないファイルのキャッシュ削除\n・欠損メタデータやサムネイルの再生成\n\n上記が行われます。件数によっては\n非常に時間がかかる場合があります。');
+    if (isConfirmed) {
+      let unlisten = null;
+      try {
+        unlisten = await window.__TAURI__.event.listen('audit-progress', (event) => {
+          const p = event.payload;
+          uiManager.showToast(`キャッシュ精査中... ${p.current} / ${p.total}\n削除: ${p.deleted} | 修復: ${p.fixed}`, 0, 'cache-audit', 'info');
+        });
+        uiManager.showToast('キャッシュの精査を開始しました...', 0, 'cache-audit', 'info');
+
+        const invoke = window.__TAURI__.invoke || (window.__TAURI__.tauri && window.__TAURI__.tauri.invoke) || (window.__TAURI__.core && window.__TAURI__.core.invoke);
+        await invoke('audit_cache');
+
+        uiManager.showToast('キャッシュの精査と修復が完了しました！', 3000, 'cache-audit', 'success');
+      } catch (err) {
+        console.error('Failed to audit cache:', err);
+        uiManager.showToast('キャッシュの精査中にエラーが発生しました。', 3000, 'cache-audit', 'error');
+      } finally {
+        if (unlisten) unlisten();
       }
+    }
+  };
+
+  if (uiManager.elements.cacheSettingsBtn) {
+    uiManager.elements.cacheSettingsBtn.innerHTML = UIManager.ICONS.SETTINGS;
+    uiManager.bindTooltip(uiManager.elements.cacheSettingsBtn, 'キャッシュ設定');
+    uiManager.elements.cacheSettingsBtn.addEventListener('click', () => {
+      uiManager.applyGlowEffect(uiManager.elements.cacheSettingsBtn);
+      uiManager.hideCustomTooltip();
+      openCacheSettingsModal({
+        onOpenCacheFolder: handleOpenCacheFolder,
+        onClearCache: handleClearCache,
+        onAuditCache: handleAuditCache
+      });
     });
   }
 
@@ -2968,6 +2940,22 @@ window.addEventListener('DOMContentLoaded', async () => {
   }
 
   initModalHandlers();
+
+  // 起動時にデータフォルダのフォールバックが発生していれば1回だけ通知する
+  if (window.veloceAPI && window.veloceAPI.getDataFolderStatus) {
+    window.veloceAPI.getDataFolderStatus()
+      .then((status) => {
+        if (status && status.fell_back) {
+          uiManager.showToast(
+            '指定されたデータフォルダが使えないため、既定のフォルダで起動しました',
+            6000,
+            'data-folder-fallback',
+            'warning'
+          );
+        }
+      })
+      .catch((err) => console.error('Failed to get data folder status:', err));
+  }
 
   const savedSort = getSetting('currentSort');
   if (savedSort) {

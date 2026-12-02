@@ -5,7 +5,10 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use crate::models::FullMetadata;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use serde::{Deserialize, Serialize};
+use crate::models::{DataFolderStatus, FullMetadata};
 
 /// 数値を解釈する自然なソート（Natural Sort）の比較関数
 pub fn natural_cmp(s1: &str, s2: &str) -> Ordering {
@@ -221,12 +224,221 @@ pub fn extract_searchable_strings(meta: &FullMetadata) -> (String, String, Strin
     (p.to_lowercase(), np.to_lowercase(), s.to_lowercase())
 }
 
-/// アプリケーション専用のローカルデータディレクトリを取得する (`AppData/Local/Veloce`)
-pub fn get_veloce_data_dir() -> Option<std::path::PathBuf> {
+/// データフォルダ変更ポインタのファイル名（既定データフォルダ直下に配置）
+pub const DATA_FOLDER_POINTER_FILE: &str = "data_folder.json";
+
+/// ポインタ JSON のスキーマ
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct DataFolderPointer {
+    pub data_dir: String,
+}
+
+/// 起動時に1回だけ解決されるデータフォルダ情報
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedDataDir {
+    pub effective_path: PathBuf,
+    pub default_path: PathBuf,
+    pub is_custom: bool,
+    pub fell_back: bool,
+}
+
+static RESOLVED_DATA_DIR: OnceLock<Option<ResolvedDataDir>> = OnceLock::new();
+
+/// 既定のアプリケーションローカルデータディレクトリを取得する (`%LOCALAPPDATA%\Veloce`)
+pub fn get_default_data_dir() -> Option<PathBuf> {
     tauri::api::path::local_data_dir().map(|mut p| {
         p.push("Veloce");
         p
     })
+}
+
+/// 比較用にパス文字列を正規化する（UNCプレフィックス除去・区切り文字統一・末尾区切り除去・Windows大文字小文字吸収）
+pub fn normalize_path_for_compare(path: &Path) -> String {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = canonical.to_string_lossy();
+    let stripped = normalize_unc_path(&raw);
+    let mut s = stripped.replace('/', "\\");
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
+    #[cfg(windows)]
+    {
+        s = s.to_lowercase();
+    }
+    s
+}
+
+/// 2つのパスが同一ディレクトリを指すかを比較する
+pub fn paths_equal_normalized(a: &Path, b: &Path) -> bool {
+    normalize_path_for_compare(a) == normalize_path_for_compare(b)
+}
+
+/// 指定ディレクトリを作成（未存在時）し、一時プローブファイルの作成と削除で書き込み可能か検証する
+pub fn verify_dir_writable(dir: &Path) -> Result<(), String> {
+    if dir.exists() && !dir.is_dir() {
+        return Err("指定されたパスはフォルダではありません".to_string());
+    }
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("フォルダを作成できませんでした: {}", e))?;
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let probe_name = format!(".veloce_write_probe_{}_{}", std::process::id(), nanos);
+    let probe_path = dir.join(probe_name);
+
+    let write_res = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe_path)?;
+        f.write_all(b"veloce")?;
+        f.flush()?;
+        Ok(())
+    })();
+
+    let _ = std::fs::remove_file(&probe_path);
+
+    write_res.map_err(|e| format!("指定されたフォルダに書き込みできませんでした: {}", e))
+}
+
+/// 既定フォルダ内のポインタ JSON (`data_folder.json`) を読み取り、有効なデータフォルダを解決する（テスト可能な純粋関数）
+pub fn resolve_data_dir_from_default(default_dir: &Path) -> ResolvedDataDir {
+    let pointer_path = default_dir.join(DATA_FOLDER_POINTER_FILE);
+    if !pointer_path.exists() {
+        return ResolvedDataDir {
+            effective_path: default_dir.to_path_buf(),
+            default_path: default_dir.to_path_buf(),
+            is_custom: false,
+            fell_back: false,
+        };
+    }
+
+    let content = match std::fs::read_to_string(&pointer_path) {
+        Ok(c) => c,
+        Err(_) => {
+            return ResolvedDataDir {
+                effective_path: default_dir.to_path_buf(),
+                default_path: default_dir.to_path_buf(),
+                is_custom: false,
+                fell_back: true,
+            };
+        }
+    };
+
+    let parsed: DataFolderPointer = match serde_json::from_str(&content) {
+        Ok(p) => p,
+        Err(_) => {
+            return ResolvedDataDir {
+                effective_path: default_dir.to_path_buf(),
+                default_path: default_dir.to_path_buf(),
+                is_custom: false,
+                fell_back: true,
+            };
+        }
+    };
+
+    let trimmed = parsed.data_dir.trim();
+    if trimmed.is_empty() {
+        return ResolvedDataDir {
+            effective_path: default_dir.to_path_buf(),
+            default_path: default_dir.to_path_buf(),
+            is_custom: false,
+            fell_back: true,
+        };
+    }
+
+    let target = PathBuf::from(trimmed);
+    if !target.is_absolute() {
+        return ResolvedDataDir {
+            effective_path: default_dir.to_path_buf(),
+            default_path: default_dir.to_path_buf(),
+            is_custom: false,
+            fell_back: true,
+        };
+    }
+
+    if paths_equal_normalized(&target, default_dir) {
+        return ResolvedDataDir {
+            effective_path: default_dir.to_path_buf(),
+            default_path: default_dir.to_path_buf(),
+            is_custom: false,
+            fell_back: false,
+        };
+    }
+
+    match verify_dir_writable(&target) {
+        Ok(()) => ResolvedDataDir {
+            effective_path: target,
+            default_path: default_dir.to_path_buf(),
+            is_custom: true,
+            fell_back: false,
+        },
+        Err(_) => ResolvedDataDir {
+            effective_path: default_dir.to_path_buf(),
+            default_path: default_dir.to_path_buf(),
+            is_custom: false,
+            fell_back: true,
+        },
+    }
+}
+
+/// 既定フォルダへポインタ JSON (`data_folder.json`) を書き込む
+pub fn write_data_folder_pointer(default_dir: &Path, target_dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(default_dir)
+        .map_err(|e| format!("既定データフォルダの作成に失敗しました: {}", e))?;
+    let pointer = DataFolderPointer {
+        data_dir: target_dir.to_string_lossy().to_string(),
+    };
+    let json = serde_json::to_string_pretty(&pointer)
+        .map_err(|e| format!("ポインタ設定のシリアライズに失敗しました: {}", e))?;
+    let pointer_path = default_dir.join(DATA_FOLDER_POINTER_FILE);
+    std::fs::write(&pointer_path, json)
+        .map_err(|e| format!("ポインタ設定の保存に失敗しました: {}", e))
+}
+
+/// 既定フォルダのポインタ JSON (`data_folder.json`) を削除する（未存在時は正常終了）
+pub fn remove_data_folder_pointer(default_dir: &Path) -> Result<(), String> {
+    let pointer_path = default_dir.join(DATA_FOLDER_POINTER_FILE);
+    if pointer_path.exists() {
+        std::fs::remove_file(&pointer_path)
+            .map_err(|e| format!("ポインタ設定の削除に失敗しました: {}", e))?;
+    }
+    Ok(())
+}
+
+/// 起動時に1回だけ解決・キャッシュされたデータフォルダ情報を取得する
+pub fn get_resolved_data_dir() -> Option<&'static ResolvedDataDir> {
+    RESOLVED_DATA_DIR
+        .get_or_init(|| get_default_data_dir().map(|d| resolve_data_dir_from_default(&d)))
+        .as_ref()
+}
+
+/// 有効なアプリケーションデータディレクトリを取得する（ポインタ解決済みのキャッシュを返却）
+pub fn get_veloce_data_dir() -> Option<PathBuf> {
+    get_resolved_data_dir().map(|r| r.effective_path.clone())
+}
+
+/// 現在のデータフォルダ解決状態（有効パス・既定パス・カスタム使用有無・フォールバック有無）を返却する
+#[tauri::command]
+pub fn get_data_folder_status() -> DataFolderStatus {
+    if let Some(resolved) = get_resolved_data_dir() {
+        DataFolderStatus {
+            effective_path: resolved.effective_path.to_string_lossy().to_string(),
+            default_path: resolved.default_path.to_string_lossy().to_string(),
+            is_custom: resolved.is_custom,
+            fell_back: resolved.fell_back,
+        }
+    } else {
+        DataFolderStatus {
+            effective_path: ".veloce_cache".to_string(),
+            default_path: ".veloce_cache".to_string(),
+            is_custom: false,
+            fell_back: false,
+        }
+    }
 }
 
 /// フロントエンドからのデバッグログを出力する
@@ -392,5 +604,88 @@ mod tests {
             let optimized_hex = hash_path_mtime_hex(path, mtime);
             assert_eq!(legacy_hex, optimized_hex);
         }
+    }
+
+    #[test]
+    fn test_resolve_data_dir_no_pointer_uses_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let default_dir = tmp.path().join("Veloce");
+        std::fs::create_dir_all(&default_dir).unwrap();
+
+        let resolved = resolve_data_dir_from_default(&default_dir);
+        assert_eq!(resolved.effective_path, default_dir);
+        assert_eq!(resolved.default_path, default_dir);
+        assert!(!resolved.is_custom);
+        assert!(!resolved.fell_back);
+    }
+
+    #[test]
+    fn test_resolve_data_dir_valid_pointer_uses_custom() {
+        let tmp = tempfile::tempdir().unwrap();
+        let default_dir = tmp.path().join("Veloce");
+        let custom_dir = tmp.path().join("CustomData");
+        std::fs::create_dir_all(&default_dir).unwrap();
+
+        write_data_folder_pointer(&default_dir, &custom_dir).unwrap();
+
+        let resolved = resolve_data_dir_from_default(&default_dir);
+        assert_eq!(resolved.effective_path, custom_dir);
+        assert_eq!(resolved.default_path, default_dir);
+        assert!(resolved.is_custom);
+        assert!(!resolved.fell_back);
+        assert!(custom_dir.is_dir(), "カスタムフォルダが自動作成されること");
+    }
+
+    #[test]
+    fn test_resolve_data_dir_unwritable_target_falls_back_with_flag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let default_dir = tmp.path().join("Veloce");
+        std::fs::create_dir_all(&default_dir).unwrap();
+
+        // 通常ファイルを親パスとして指定し、ディレクトリ作成・書き込みが確実に失敗する状況を作る
+        let blocker_file = tmp.path().join("not_a_dir");
+        std::fs::write(&blocker_file, b"file").unwrap();
+        let invalid_target = blocker_file.join("sub");
+
+        write_data_folder_pointer(&default_dir, &invalid_target).unwrap();
+
+        let resolved = resolve_data_dir_from_default(&default_dir);
+        assert_eq!(resolved.effective_path, default_dir);
+        assert_eq!(resolved.default_path, default_dir);
+        assert!(!resolved.is_custom);
+        assert!(resolved.fell_back);
+    }
+
+    #[test]
+    fn test_resolve_data_dir_broken_json_falls_back_with_flag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let default_dir = tmp.path().join("Veloce");
+        std::fs::create_dir_all(&default_dir).unwrap();
+
+        std::fs::write(default_dir.join(DATA_FOLDER_POINTER_FILE), "{ broken json").unwrap();
+
+        let resolved = resolve_data_dir_from_default(&default_dir);
+        assert_eq!(resolved.effective_path, default_dir);
+        assert_eq!(resolved.default_path, default_dir);
+        assert!(!resolved.is_custom);
+        assert!(resolved.fell_back);
+    }
+
+    #[test]
+    fn test_resolve_data_dir_relative_path_falls_back_with_flag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let default_dir = tmp.path().join("Veloce");
+        std::fs::create_dir_all(&default_dir).unwrap();
+
+        std::fs::write(
+            default_dir.join(DATA_FOLDER_POINTER_FILE),
+            r#"{"data_dir": "relative/path"}"#,
+        )
+        .unwrap();
+
+        let resolved = resolve_data_dir_from_default(&default_dir);
+        assert_eq!(resolved.effective_path, default_dir);
+        assert!(!resolved.is_custom);
+        assert!(resolved.fell_back);
     }
 }

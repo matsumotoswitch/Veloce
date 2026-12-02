@@ -3871,6 +3871,245 @@ async fn get_cache_info() -> CacheInfo {
     })
 }
 
+/// 指定されたSQLiteテーブルの行数を取得する（テーブル未存在時は None）
+fn query_table_row_count(conn: &rusqlite::Connection, table_name: &str) -> Result<Option<i64>, String> {
+    let exists: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+            rusqlite::params![table_name],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("テーブル存在確認に失敗しました ({}): {}", table_name, e))?;
+    if exists == 0 {
+        return Ok(None);
+    }
+    let sql = format!("SELECT COUNT(*) FROM \"{}\"", table_name);
+    let count: i64 = conn
+        .query_row(&sql, [], |row| row.get(0))
+        .map_err(|e| format!("行数取得に失敗しました ({}): {}", table_name, e))?;
+    Ok(Some(count))
+}
+
+/// SQLite データベースを `VACUUM INTO` で整合コピーし、コピー先に対して
+/// `PRAGMA integrity_check` および指定テーブルの行数検証を実行する。
+fn vacuum_into_and_verify(
+    src_conn: &rusqlite::Connection,
+    dest_db_path: &std::path::Path,
+    verify_tables: &[&str],
+) -> Result<(), String> {
+    let mut counts_before: Vec<(&str, Option<i64>)> = Vec::with_capacity(verify_tables.len());
+    for &tbl in verify_tables {
+        counts_before.push((tbl, query_table_row_count(src_conn, tbl)?));
+    }
+
+    let dest_str = dest_db_path.to_string_lossy().to_string();
+    src_conn
+        .execute("VACUUM INTO ?1", rusqlite::params![dest_str])
+        .map_err(|e| format!("データベースの整合コピー (VACUUM INTO) に失敗しました: {}", e))?;
+
+    let mut counts_after: Vec<(&str, Option<i64>)> = Vec::with_capacity(verify_tables.len());
+    for &tbl in verify_tables {
+        counts_after.push((tbl, query_table_row_count(src_conn, tbl)?));
+    }
+
+    let dest_conn = rusqlite::Connection::open_with_flags(
+        dest_db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(|e| format!("移行先データベースの検証オープンに失敗しました: {}", e))?;
+
+    let mut stmt = dest_conn
+        .prepare("PRAGMA integrity_check")
+        .map_err(|e| format!("整合性チェックの準備に失敗しました: {}", e))?;
+    let check_rows: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|e| format!("整合性チェックの実行に失敗しました: {}", e))?
+        .filter_map(|r| r.ok())
+        .collect();
+    if check_rows.len() != 1 || !check_rows[0].eq_ignore_ascii_case("ok") {
+        return Err(format!(
+            "移行先データベースの整合性検証に失敗しました: {}",
+            check_rows.join("; ")
+        ));
+    }
+
+    for (idx, &tbl) in verify_tables.iter().enumerate() {
+        let before = counts_before[idx].1;
+        let after = counts_after[idx].1;
+        if let (Some(c_before), Some(c_after)) = (before, after) {
+            let dest_count = query_table_row_count(&dest_conn, tbl)?
+                .ok_or_else(|| format!("移行先にテーブル {} が存在しません", tbl))?;
+            let min_c = c_before.min(c_after);
+            let max_c = c_before.max(c_after);
+            if dest_count < min_c || dest_count > max_c {
+                return Err(format!(
+                    "移行先テーブル {} の行数が一致しません (移行元: {}..{}, 移行先: {})",
+                    tbl, min_c, max_c, dest_count
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// データフォルダの保存先変更（検証・任意の DB 整合移行・ポインタ JSON 更新）のコアロジック。
+/// 移行対象は `veloce_cache.db` と `veloce_settings.db` の 2 ファイルのみ。
+fn perform_set_data_folder(
+    default_dir: &std::path::Path,
+    current_effective_dir: &std::path::Path,
+    new_path: &str,
+    migrate: bool,
+    cache_pool: &r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>,
+    settings_pool: &r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>,
+) -> Result<crate::models::SetDataFolderResult, String> {
+    let trimmed = new_path.trim();
+    if trimmed.is_empty() {
+        return Err("フォルダパスが指定されていません".to_string());
+    }
+
+    let target_dir = std::path::PathBuf::from(trimmed);
+    if !target_dir.is_absolute() {
+        return Err("絶対パスを指定してください".to_string());
+    }
+
+    if crate::utils::paths_equal_normalized(&target_dir, current_effective_dir) {
+        return Err("現在のデータフォルダと同じフォルダは指定できません".to_string());
+    }
+
+    crate::utils::verify_dir_writable(&target_dir)?;
+
+    let dest_cache_db = target_dir.join("veloce_cache.db");
+    let dest_settings_db = target_dir.join("veloce_settings.db");
+
+    if dest_cache_db.exists() || dest_settings_db.exists() {
+        return Err(
+            "指定先のフォルダに既存のデータベースファイル（veloce_cache.db または veloce_settings.db）が存在するため変更できません。空のフォルダを指定してください。"
+                .to_string(),
+        );
+    }
+
+    if migrate {
+        let migrate_res: Result<(), String> = (|| {
+            let cache_conn = cache_pool
+                .get()
+                .map_err(|e| format!("キャッシュDB接続の取得に失敗しました: {}", e))?;
+            vacuum_into_and_verify(&cache_conn, &dest_cache_db, &["cache", "ratings"])?;
+            drop(cache_conn);
+
+            let settings_conn = settings_pool
+                .get()
+                .map_err(|e| format!("設定DB接続の取得に失敗しました: {}", e))?;
+            vacuum_into_and_verify(&settings_conn, &dest_settings_db, &["app_settings"])?;
+            drop(settings_conn);
+
+            Ok(())
+        })();
+
+        if let Err(err) = migrate_res {
+            let _ = std::fs::remove_file(&dest_cache_db);
+            let _ = std::fs::remove_file(&dest_settings_db);
+            return Err(err);
+        }
+    }
+
+    if crate::utils::paths_equal_normalized(&target_dir, default_dir) {
+        crate::utils::remove_data_folder_pointer(default_dir)?;
+    } else {
+        crate::utils::write_data_folder_pointer(default_dir, &target_dir)?;
+    }
+
+    Ok(crate::models::SetDataFolderResult {
+        new_path: target_dir.to_string_lossy().to_string(),
+        migrated: migrate,
+        restart_required: true,
+    })
+}
+
+/// データフォルダのポインタ JSON を削除し、次回起動時に既定フォルダへ戻すコアロジック。
+fn perform_reset_data_folder(
+    default_dir: &std::path::Path,
+) -> Result<crate::models::SetDataFolderResult, String> {
+    crate::utils::remove_data_folder_pointer(default_dir)?;
+    Ok(crate::models::SetDataFolderResult {
+        new_path: default_dir.to_string_lossy().to_string(),
+        migrated: false,
+        restart_required: true,
+    })
+}
+
+/// データフォルダ選択ダイアログを開き、選択された絶対パス（キャンセル時は None）を返す
+#[tauri::command]
+async fn pick_data_folder() -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut dialog = tauri::api::dialog::blocking::FileDialogBuilder::new()
+            .set_title("データフォルダを選択");
+        if let Some(current) = get_veloce_data_dir() {
+            if current.exists() {
+                dialog = dialog.set_directory(current);
+            }
+        }
+        Ok(dialog
+            .pick_folder()
+            .map(|p| p.to_string_lossy().to_string()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// データフォルダの保存先を変更する（migrate=true の場合は VACUUM INTO による整合移行と検証を実施）
+#[tauri::command]
+async fn set_data_folder(
+    new_path: String,
+    migrate: bool,
+    state: tauri::State<'_, AppState>,
+) -> Result<crate::models::SetDataFolderResult, String> {
+    let cache_pool = state.db_conn.clone();
+    let settings_pool = state.settings_db_conn.clone();
+
+    tokio::task::spawn_blocking(move || {
+        let default_dir = crate::utils::get_default_data_dir()
+            .ok_or_else(|| "既定のデータフォルダを特定できませんでした".to_string())?;
+        let current_effective_dir = get_veloce_data_dir().unwrap_or_else(|| default_dir.clone());
+        perform_set_data_folder(
+            &default_dir,
+            &current_effective_dir,
+            &new_path,
+            migrate,
+            &cache_pool,
+            &settings_pool,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// データフォルダ設定を既定フォルダへ戻す（ポインタ JSON を削除、再起動で反映）
+#[tauri::command]
+async fn reset_data_folder() -> Result<crate::models::SetDataFolderResult, String> {
+    tokio::task::spawn_blocking(move || {
+        let default_dir = crate::utils::get_default_data_dir()
+            .ok_or_else(|| "既定のデータフォルダを特定できませんでした".to_string())?;
+        perform_reset_data_folder(&default_dir)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// データベースの WAL チェックポイントと単一インスタンス排他ロックの解放を行った上でアプリを再起動する
+#[tauri::command]
+async fn restart_app(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    perform_shutdown_checkpoints(&state);
+    if let Some(guard) = ACTIVE_SINGLE_INSTANCE.get() {
+        guard.release();
+    }
+    tauri::api::process::restart(&app.env());
+    Ok(())
+}
+
 /// アプリ終了フラグ（多重実行防止）
 static IS_EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -4055,11 +4294,14 @@ const SINGLE_INSTANCE_EVENT_NAME: &str = "Local\\com.matsumotoswitch.veloce.acti
 /// Windows 環境では名前付き Mutex (`CreateMutexW`) により OS カーネルレベルで単一インスタンスを保証する。
 /// プロセスが強制終了された場合でもカーネルが Mutex ハンドルを自動解放するため、ロック残留による起動不能は発生しない。
 /// また、後発プロセスは名前付き自動リセット Event (`OpenEventW` + `SetEvent`) で既存プロセスへ前面化を通知して即終了する。
+static ACTIVE_SINGLE_INSTANCE: std::sync::OnceLock<std::sync::Arc<SingleInstanceGuard>> =
+    std::sync::OnceLock::new();
+
 struct SingleInstanceGuard {
     #[cfg(windows)]
-    mutex_handle: isize,
+    mutex_handle: parking_lot::Mutex<isize>,
     #[cfg(windows)]
-    activate_event: Option<isize>,
+    activate_event: parking_lot::Mutex<Option<isize>>,
     #[cfg(windows)]
     stop_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
     #[cfg(windows)]
@@ -4105,8 +4347,8 @@ impl SingleInstanceGuard {
         .map(|h| h.0);
 
         Ok(Some(Self {
-            mutex_handle: handle.0,
-            activate_event,
+            mutex_handle: parking_lot::Mutex::new(handle.0),
+            activate_event: parking_lot::Mutex::new(activate_event),
             stop_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             listener_thread: parking_lot::Mutex::new(None),
         }))
@@ -4148,7 +4390,7 @@ impl SingleInstanceGuard {
     where
         F: FnMut() + Send + 'static,
     {
-        let Some(ev_raw) = self.activate_event else {
+        let Some(ev_raw) = *self.activate_event.lock() else {
             return;
         };
         let mut slot = self.listener_thread.lock();
@@ -4181,16 +4423,14 @@ impl SingleInstanceGuard {
         F: FnMut() + Send + 'static,
     {
     }
-}
-
-#[cfg(windows)]
-impl Drop for SingleInstanceGuard {
-    fn drop(&mut self) {
+    /// 単一インスタンス排他ロックおよび待機スレッドを明示解放する（アプリ再起動前に呼び出す）
+    #[cfg(windows)]
+    fn release(&self) {
         use windows::Win32::Foundation::{CloseHandle, HANDLE};
         use windows::Win32::System::Threading::SetEvent;
 
         self.stop_flag.store(true, std::sync::atomic::Ordering::Release);
-        if let Some(ev_raw) = self.activate_event {
+        if let Some(ev_raw) = *self.activate_event.lock() {
             unsafe {
                 let _ = SetEvent(HANDLE(ev_raw));
             }
@@ -4198,17 +4438,28 @@ impl Drop for SingleInstanceGuard {
         if let Some(jh) = self.listener_thread.lock().take() {
             let _ = jh.join();
         }
-        if let Some(ev_raw) = self.activate_event.take() {
+        if let Some(ev_raw) = self.activate_event.lock().take() {
             unsafe {
                 let _ = CloseHandle(HANDLE(ev_raw));
             }
         }
-        if self.mutex_handle != 0 {
+        let mut mutex_guard = self.mutex_handle.lock();
+        if *mutex_guard != 0 {
             unsafe {
-                let _ = CloseHandle(HANDLE(self.mutex_handle));
+                let _ = CloseHandle(HANDLE(*mutex_guard));
             }
-            self.mutex_handle = 0;
+            *mutex_guard = 0;
         }
+    }
+
+    #[cfg(not(windows))]
+    fn release(&self) {}
+}
+
+#[cfg(windows)]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -4283,6 +4534,9 @@ fn main() {
         }
     };
     let single_instance_for_setup = single_instance_guard.clone();
+    if let Some(ref guard) = single_instance_guard {
+        let _ = ACTIVE_SINGLE_INSTANCE.set(guard.clone());
+    }
 
     let db_conn = init_db().expect("Failed to initialize SQLite database");
     let (settings_db_conn, settings_db_existed) = init_settings_db().expect("Failed to initialize settings database");
@@ -4646,6 +4900,11 @@ fn main() {
             clear_cache,
             audit_cache,
             get_cache_info,
+            utils::get_data_folder_status,
+            pick_data_folder,
+            set_data_folder,
+            reset_data_folder,
+            restart_app,
             smart_folder::get_smart_folder_counts,
             open_in_explorer,
             check_conflicts,
@@ -10673,5 +10932,206 @@ mod viewer_tests {
             .map(|f| f.name.clone())
             .collect();
         assert_eq!(inc_names, vec!["a.png", "b.png"]);
+    }
+
+    fn build_file_backed_pools(
+        dir: &std::path::Path,
+    ) -> (
+        r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>,
+        r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>,
+    ) {
+        std::fs::create_dir_all(dir).unwrap();
+        let cache_path = dir.join("veloce_cache.db");
+        let settings_path = dir.join("veloce_settings.db");
+
+        let cache_mgr = r2d2_sqlite::SqliteConnectionManager::file(&cache_path).with_init(|conn| {
+            conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")
+        });
+        let cache_pool = r2d2::Pool::builder().max_size(2).build(cache_mgr).unwrap();
+        {
+            let conn = cache_pool.get().unwrap();
+            init_cache_schema_ddl(&conn).unwrap();
+            conn.execute(
+                "INSERT INTO cache (hash_key, path, mtime, width, height) VALUES ('h1', 'C:\\img\\a.png', 100, 512, 512)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO ratings (path, rating) VALUES ('C:\\img\\a.png', 5)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let settings_mgr = r2d2_sqlite::SqliteConnectionManager::file(&settings_path).with_init(|conn| {
+            conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")
+        });
+        let settings_pool = r2d2::Pool::builder().max_size(2).build(settings_mgr).unwrap();
+        {
+            let conn = settings_pool.get().unwrap();
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO app_settings (key, value) VALUES ('theme', 'light')",
+                [],
+            )
+            .unwrap();
+        }
+
+        (cache_pool, settings_pool)
+    }
+
+    #[test]
+    fn test_set_data_folder_migrate_true_vacuums_and_verifies_both_dbs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let default_dir = tmp.path().join("DefaultVeloce");
+        let custom_dir = tmp.path().join("CustomVeloce");
+        let (cache_pool, settings_pool) = build_file_backed_pools(&default_dir);
+
+        let res = perform_set_data_folder(
+            &default_dir,
+            &default_dir,
+            &custom_dir.to_string_lossy(),
+            true,
+            &cache_pool,
+            &settings_pool,
+        )
+        .unwrap();
+
+        assert!(res.migrated);
+        assert!(res.restart_required);
+        assert_eq!(res.new_path, custom_dir.to_string_lossy().to_string());
+
+        // 移行先に両 DB が整合コピーされ、-wal / -shm は持ち込まれないこと
+        let dest_cache = custom_dir.join("veloce_cache.db");
+        let dest_settings = custom_dir.join("veloce_settings.db");
+        assert!(dest_cache.is_file());
+        assert!(dest_settings.is_file());
+        assert!(!custom_dir.join("veloce_cache.db-wal").exists());
+        assert!(!custom_dir.join("veloce_settings.db-wal").exists());
+
+        let c_conn = rusqlite::Connection::open(&dest_cache).unwrap();
+        let cache_cnt: i64 = c_conn.query_row("SELECT COUNT(*) FROM cache", [], |r| r.get(0)).unwrap();
+        let rating_cnt: i64 = c_conn.query_row("SELECT COUNT(*) FROM ratings", [], |r| r.get(0)).unwrap();
+        assert_eq!(cache_cnt, 1);
+        assert_eq!(rating_cnt, 1);
+
+        let s_conn = rusqlite::Connection::open(&dest_settings).unwrap();
+        let theme: String = s_conn
+            .query_row("SELECT value FROM app_settings WHERE key='theme'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(theme, "light");
+
+        // 既定フォルダにポインタ JSON が保存され、次回解決でカスタムフォルダになること
+        let resolved = crate::utils::resolve_data_dir_from_default(&default_dir);
+        assert!(resolved.is_custom);
+        assert!(!resolved.fell_back);
+        assert_eq!(resolved.effective_path, custom_dir);
+    }
+
+    #[test]
+    fn test_set_data_folder_migrate_false_writes_pointer_without_copying_db() {
+        let tmp = tempfile::tempdir().unwrap();
+        let default_dir = tmp.path().join("DefaultVeloce");
+        let fresh_dir = tmp.path().join("FreshVeloce");
+        let (cache_pool, settings_pool) = build_file_backed_pools(&default_dir);
+
+        let res = perform_set_data_folder(
+            &default_dir,
+            &default_dir,
+            &fresh_dir.to_string_lossy(),
+            false,
+            &cache_pool,
+            &settings_pool,
+        )
+        .unwrap();
+
+        assert!(!res.migrated);
+        assert!(res.restart_required);
+        assert!(!fresh_dir.join("veloce_cache.db").exists());
+        assert!(!fresh_dir.join("veloce_settings.db").exists());
+        assert!(default_dir.join("veloce_cache.db").exists(), "旧フォルダのデータは残ること");
+        assert!(default_dir.join(crate::utils::DATA_FOLDER_POINTER_FILE).exists());
+    }
+
+    #[test]
+    fn test_set_data_folder_rejects_existing_db_relative_and_same_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let default_dir = tmp.path().join("DefaultVeloce");
+        let occupied_dir = tmp.path().join("OccupiedVeloce");
+        let (cache_pool, settings_pool) = build_file_backed_pools(&default_dir);
+
+        // 相対パスは拒否
+        assert!(perform_set_data_folder(
+            &default_dir,
+            &default_dir,
+            "relative/dir",
+            true,
+            &cache_pool,
+            &settings_pool
+        )
+        .is_err());
+
+        // 現在の有効フォルダと同一パスは拒否
+        assert!(perform_set_data_folder(
+            &default_dir,
+            &default_dir,
+            &default_dir.to_string_lossy(),
+            false,
+            &cache_pool,
+            &settings_pool
+        )
+        .is_err());
+
+        // 既存 DB があるフォルダは migrate=true / false ともに拒否し上書きしない
+        std::fs::create_dir_all(&occupied_dir).unwrap();
+        let existing_db = occupied_dir.join("veloce_cache.db");
+        std::fs::write(&existing_db, b"original-marker").unwrap();
+
+        assert!(perform_set_data_folder(
+            &default_dir,
+            &default_dir,
+            &occupied_dir.to_string_lossy(),
+            true,
+            &cache_pool,
+            &settings_pool
+        )
+        .is_err());
+        assert!(perform_set_data_folder(
+            &default_dir,
+            &default_dir,
+            &occupied_dir.to_string_lossy(),
+            false,
+            &cache_pool,
+            &settings_pool
+        )
+        .is_err());
+
+        assert_eq!(std::fs::read(&existing_db).unwrap(), b"original-marker");
+        assert!(!default_dir.join(crate::utils::DATA_FOLDER_POINTER_FILE).exists());
+    }
+
+    #[test]
+    fn test_reset_data_folder_removes_pointer_and_preserves_custom_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        let default_dir = tmp.path().join("DefaultVeloce");
+        let custom_dir = tmp.path().join("CustomVeloce");
+        std::fs::create_dir_all(&default_dir).unwrap();
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        let custom_db = custom_dir.join("veloce_cache.db");
+        std::fs::write(&custom_db, b"keep-me").unwrap();
+        crate::utils::write_data_folder_pointer(&default_dir, &custom_dir).unwrap();
+
+        let res = perform_reset_data_folder(&default_dir).unwrap();
+        assert!(res.restart_required);
+        assert!(!res.migrated);
+        assert!(!default_dir.join(crate::utils::DATA_FOLDER_POINTER_FILE).exists());
+        assert!(custom_db.exists(), "カスタムフォルダのデータ自体は削除されないこと");
+
+        // 2回目のリセットも冪等に成功すること
+        assert!(perform_reset_data_folder(&default_dir).is_ok());
     }
 }

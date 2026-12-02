@@ -338,6 +338,124 @@ input:-webkit-autofill:focus {
   color: var(--glow-gold);
 }
 
+/* --- キャッシュ設定ダイアログ --- */
+.cache-settings-dialog-box {
+  width: 520px;
+  max-width: calc(100vw - 32px);
+}
+
+.cache-settings-section {
+  margin-bottom: 16px;
+}
+
+.cache-settings-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.cache-settings-label-row .form-label {
+  margin-bottom: 0;
+}
+
+.cache-settings-badge {
+  font-size: var(--font-size-xs);
+  padding: 2px 8px;
+  border-radius: var(--radius-xs);
+  background-color: var(--accent-subtle);
+  color: var(--accent-hover);
+  border: 1px solid var(--accent-color);
+  white-space: nowrap;
+}
+
+.cache-settings-warning {
+  margin-bottom: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--glow-gold);
+  background-color: rgba(var(--glow-gold-rgb), 0.12);
+  color: var(--text-color);
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+}
+
+.cache-settings-path {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-color);
+  background-color: var(--sunken-bg);
+  color: var(--text-color);
+  font-family: var(--font-family-mono);
+  font-size: var(--font-size-xs);
+  word-break: break-all;
+  user-select: text;
+  -webkit-user-select: text;
+  margin-bottom: 6px;
+}
+
+.cache-settings-size {
+  font-size: var(--font-size-xs);
+  color: rgba(var(--text-rgb), 0.8);
+  margin-bottom: 10px;
+}
+
+.cache-settings-inline-actions,
+.cache-settings-ops-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.cache-settings-radio-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 8px 0;
+  font-size: var(--font-size-sm);
+  color: var(--text-color);
+  cursor: pointer;
+  line-height: 1.4;
+}
+
+.cache-settings-radio-option input[type="radio"] {
+  margin-top: 2px;
+  accent-color: var(--accent-color);
+}
+
+.cache-settings-note {
+  margin: 10px 0 0 0;
+  font-size: var(--font-size-xs);
+  color: rgba(var(--text-rgb), 0.75);
+  line-height: 1.5;
+}
+
+.cache-settings-error {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--danger-red);
+  background-color: rgba(var(--danger-rgb), 0.12);
+  color: var(--danger-red);
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+.cache-settings-restart-msg {
+  font-size: var(--font-size-sm);
+  color: var(--text-color);
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.is-hidden {
+  display: none !important;
+}
+
 /* ダイアログやモーダルの閉じるボタン */
 .dialog-close-btn,
 .close-btn {

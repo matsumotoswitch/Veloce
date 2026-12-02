@@ -487,6 +487,14 @@ export function initModalHandlers() {
     document.getElementById('diff-modal')?.classList.remove('show');
   });
 
+  document.getElementById('cache-settings-close-btn')?.addEventListener('click', () => {
+    closeCacheSettingsModal();
+  });
+
+  document.getElementById('cache-settings-footer-close-btn')?.addEventListener('click', () => {
+    closeCacheSettingsModal();
+  });
+
   // オーバーレイ背景クリック時の安全な閉じる処理
   window.addEventListener('click', (e) => {
     const diffModal = document.getElementById('diff-modal');
@@ -501,7 +509,289 @@ export function initModalHandlers() {
     if (sfModal && e.target === sfModal) {
       sfModal.classList.remove('show');
     }
+    const cacheModal = document.getElementById('cache-settings-modal');
+    if (cacheModal && e.target === cacheModal) {
+      closeCacheSettingsModal();
+    }
   });
+}
+
+/**
+ * キャッシュサイズ（バイト数）を人間が読みやすい MB / GB 表記に整形する。
+ * @param {number|null|undefined} bytes
+ * @returns {string}
+ */
+export function formatCacheSizeDisplay(bytes) {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) {
+    return '-';
+  }
+  const GB = 1024 * 1024 * 1024;
+  const MB = 1024 * 1024;
+  if (bytes >= GB) {
+    const gb = (bytes / GB).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    return `${gb} GB`;
+  }
+  const mb = (bytes / MB).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return `${mb} MB`;
+}
+
+let _cacheSettingsBoundModal = null;
+let _cacheSettingsCallbacks = {};
+let _cacheSettingsPendingPath = null;
+let _cacheSettingsBusy = false;
+
+/**
+ * キャッシュ設定ダイアログ内の表示ビュー（main / confirm / restart）を切り替える。
+ * @param {'main'|'confirm'|'restart'} view
+ */
+function setCacheSettingsView(view) {
+  const mainView = document.getElementById('cache-settings-main-view');
+  const confirmView = document.getElementById('cache-settings-confirm-view');
+  const restartView = document.getElementById('cache-settings-restart-view');
+  if (mainView) mainView.classList.toggle('is-hidden', view !== 'main');
+  if (confirmView) confirmView.classList.toggle('is-hidden', view !== 'confirm');
+  if (restartView) restartView.classList.toggle('is-hidden', view !== 'restart');
+}
+
+/**
+ * キャッシュ設定ダイアログの現在のデータフォルダパス・状態・キャッシュサイズを再取得して表示する。
+ */
+export async function refreshCacheSettingsInfo() {
+  const pathEl = document.getElementById('cache-folder-path');
+  const sizeEl = document.getElementById('cache-folder-size');
+  const badgeEl = document.getElementById('cache-folder-status-badge');
+  const warningEl = document.getElementById('cache-folder-fallback-warning');
+  const resetBtn = document.getElementById('cache-folder-reset-btn');
+
+  let status = null;
+  let info = null;
+
+  try {
+    const [s, i] = await Promise.all([
+      window.veloceAPI && window.veloceAPI.getDataFolderStatus
+        ? window.veloceAPI.getDataFolderStatus()
+        : Promise.resolve(null),
+      window.veloceAPI && window.veloceAPI.getCacheInfo
+        ? window.veloceAPI.getCacheInfo()
+        : Promise.resolve(null)
+    ]);
+    status = s;
+    info = i;
+  } catch (err) {
+    console.error('Failed to refresh cache settings info:', err);
+  }
+
+  const effectivePath = (status && status.effective_path) || (info && info.path) || '-';
+  if (pathEl) pathEl.textContent = effectivePath;
+
+  const sizeBytes = info ? info.totalSizeBytes : null;
+  if (sizeEl) sizeEl.textContent = `キャッシュサイズ: ${formatCacheSizeDisplay(sizeBytes)}`;
+
+  const isCustom = Boolean(status && status.is_custom);
+  const fellBack = Boolean(status && status.fell_back);
+
+  if (badgeEl) badgeEl.classList.toggle('is-hidden', !isCustom);
+  if (warningEl) warningEl.classList.toggle('is-hidden', !fellBack);
+  if (resetBtn) resetBtn.classList.toggle('is-hidden', !isCustom);
+}
+
+/**
+ * キャッシュ設定ダイアログを閉じる（移行処理実行中は閉じない）。
+ */
+export function closeCacheSettingsModal() {
+  if (_cacheSettingsBusy) return;
+  const modal = document.getElementById('cache-settings-modal');
+  if (modal) {
+    modal.classList.remove('show');
+    modal.style.display = '';
+  }
+  _cacheSettingsPendingPath = null;
+  const errorEl = document.getElementById('cache-folder-error');
+  if (errorEl) {
+    errorEl.textContent = '';
+    errorEl.classList.add('is-hidden');
+  }
+  setCacheSettingsView('main');
+}
+
+/**
+ * キャッシュ設定ダイアログ内のボタンイベントを初期化する（DOM要素単位で一度だけバインド）。
+ * @param {HTMLElement} modal
+ */
+function ensureCacheSettingsModalBound(modal) {
+  if (_cacheSettingsBoundModal === modal) return;
+  _cacheSettingsBoundModal = modal;
+
+  document.getElementById('cache-settings-close-btn')?.addEventListener('click', () => {
+    closeCacheSettingsModal();
+  });
+
+  document.getElementById('cache-settings-footer-close-btn')?.addEventListener('click', () => {
+    closeCacheSettingsModal();
+  });
+
+  document.getElementById('cache-dialog-open-btn')?.addEventListener('click', () => {
+    if (_cacheSettingsCallbacks.onOpenCacheFolder) {
+      _cacheSettingsCallbacks.onOpenCacheFolder();
+    } else if (window.veloceAPI && window.veloceAPI.openCacheFolder) {
+      window.veloceAPI.openCacheFolder();
+    }
+  });
+
+  document.getElementById('cache-dialog-clear-btn')?.addEventListener('click', async () => {
+    if (_cacheSettingsCallbacks.onClearCache) {
+      await _cacheSettingsCallbacks.onClearCache();
+      await refreshCacheSettingsInfo();
+    }
+  });
+
+  document.getElementById('cache-dialog-audit-btn')?.addEventListener('click', async () => {
+    if (_cacheSettingsCallbacks.onAuditCache) {
+      await _cacheSettingsCallbacks.onAuditCache();
+      await refreshCacheSettingsInfo();
+    }
+  });
+
+  document.getElementById('cache-folder-change-btn')?.addEventListener('click', async () => {
+    if (_cacheSettingsBusy || !window.veloceAPI || !window.veloceAPI.pickDataFolder) return;
+    try {
+      const picked = await window.veloceAPI.pickDataFolder();
+      if (!picked) return;
+
+      _cacheSettingsPendingPath = picked;
+      const targetPathEl = document.getElementById('cache-folder-target-path');
+      if (targetPathEl) targetPathEl.textContent = picked;
+
+      const migrateRadio = document.getElementById('cache-migrate-radio');
+      if (migrateRadio) migrateRadio.checked = true;
+
+      const errorEl = document.getElementById('cache-folder-error');
+      if (errorEl) {
+        errorEl.textContent = '';
+        errorEl.classList.add('is-hidden');
+      }
+
+      setCacheSettingsView('confirm');
+    } catch (err) {
+      console.error('Failed to pick data folder:', err);
+      uiManager.showToast('フォルダ選択ダイアログを開けませんでした。', 3000, 'cache-settings', 'error');
+    }
+  });
+
+  document.getElementById('cache-folder-back-btn')?.addEventListener('click', () => {
+    if (_cacheSettingsBusy) return;
+    _cacheSettingsPendingPath = null;
+    const errorEl = document.getElementById('cache-folder-error');
+    if (errorEl) {
+      errorEl.textContent = '';
+      errorEl.classList.add('is-hidden');
+    }
+    setCacheSettingsView('main');
+  });
+
+  document.getElementById('cache-folder-apply-btn')?.addEventListener('click', async () => {
+    if (_cacheSettingsBusy || !_cacheSettingsPendingPath) return;
+    if (!window.veloceAPI || !window.veloceAPI.setDataFolder) return;
+
+    const migrateRadio = document.getElementById('cache-migrate-radio');
+    const migrate = migrateRadio ? Boolean(migrateRadio.checked) : true;
+    const applyBtn = document.getElementById('cache-folder-apply-btn');
+    const backBtn = document.getElementById('cache-folder-back-btn');
+    const closeBtn = document.getElementById('cache-settings-close-btn');
+    const errorEl = document.getElementById('cache-folder-error');
+
+    _cacheSettingsBusy = true;
+    if (applyBtn) {
+      applyBtn.disabled = true;
+      applyBtn.textContent = migrate ? '移行中...' : '保存中...';
+    }
+    if (backBtn) backBtn.disabled = true;
+    if (closeBtn) closeBtn.disabled = true;
+    if (errorEl) {
+      errorEl.textContent = '';
+      errorEl.classList.add('is-hidden');
+    }
+
+    try {
+      const res = await window.veloceAPI.setDataFolder(_cacheSettingsPendingPath, migrate);
+      const restartMsgEl = document.getElementById('cache-folder-restart-message');
+      if (restartMsgEl) {
+        const destPath = (res && res.new_path) || _cacheSettingsPendingPath;
+        const modeDesc = migrate ? '既存データの移行と検証が完了しました。' : '新規開始として保存先を設定しました。';
+        restartMsgEl.textContent = `${modeDesc}\n新しい保存先（${destPath}）はアプリの再起動後に反映されます。\n再起動するまでは現在のフォルダで動作します。`;
+      }
+      _cacheSettingsPendingPath = null;
+      setCacheSettingsView('restart');
+    } catch (err) {
+      if (errorEl) {
+        errorEl.textContent = typeof err === 'string' ? err : (err && err.message ? err.message : String(err));
+        errorEl.classList.remove('is-hidden');
+      }
+    } finally {
+      _cacheSettingsBusy = false;
+      if (applyBtn) {
+        applyBtn.disabled = false;
+        applyBtn.textContent = '変更を適用';
+      }
+      if (backBtn) backBtn.disabled = false;
+      if (closeBtn) closeBtn.disabled = false;
+    }
+  });
+
+  document.getElementById('cache-folder-reset-btn')?.addEventListener('click', async () => {
+    if (_cacheSettingsBusy || !window.veloceAPI || !window.veloceAPI.resetDataFolder) return;
+    const confirmed = await uiManager.showConfirm(
+      'データフォルダを既定のフォルダに戻しますか？\n変更はアプリの再起動後に反映されます。\n（現在のカスタムフォルダ内のデータは削除されません）'
+    );
+    if (!confirmed) return;
+
+    try {
+      const res = await window.veloceAPI.resetDataFolder();
+      const restartMsgEl = document.getElementById('cache-folder-restart-message');
+      if (restartMsgEl) {
+        const destPath = (res && res.new_path) ? `（${res.new_path}）` : '';
+        restartMsgEl.textContent = `既定のデータフォルダ${destPath}へ戻す設定を保存しました。\n変更はアプリの再起動後に反映されます。\n（カスタムフォルダ側のデータはそのまま残ります）`;
+      }
+      setCacheSettingsView('restart');
+    } catch (err) {
+      console.error('Failed to reset data folder:', err);
+      uiManager.showToast('既定のフォルダへの復元に失敗しました。', 3000, 'cache-settings', 'error');
+    }
+  });
+
+  document.getElementById('cache-folder-restart-now-btn')?.addEventListener('click', async () => {
+    if (window.veloceAPI && window.veloceAPI.restartApp) {
+      try {
+        await window.veloceAPI.restartApp();
+      } catch (err) {
+        console.error('Failed to restart app:', err);
+        uiManager.showToast('アプリの再起動に失敗しました。手動で再起動してください。', 4000, 'cache-settings', 'error');
+      }
+    }
+  });
+
+  document.getElementById('cache-folder-restart-later-btn')?.addEventListener('click', () => {
+    closeCacheSettingsModal();
+  });
+}
+
+/**
+ * キャッシュ設定ダイアログを開き、現在のデータフォルダ状態とキャッシュサイズを読み込む。
+ * @param {{ onOpenCacheFolder?: () => void, onClearCache?: () => Promise<void>, onAuditCache?: () => Promise<void> }} [callbacks={}]
+ */
+export async function openCacheSettingsModal(callbacks = {}) {
+  const modal = document.getElementById('cache-settings-modal');
+  if (!modal) return;
+
+  _cacheSettingsCallbacks = callbacks || {};
+  _cacheSettingsPendingPath = null;
+  _cacheSettingsBusy = false;
+
+  ensureCacheSettingsModalBound(modal);
+  setCacheSettingsView('main');
+  modal.classList.add('show');
+
+  await refreshCacheSettingsInfo();
 }
 
 /**
@@ -511,6 +801,12 @@ export function initModalHandlers() {
  * @returns {boolean} モーダルが閉じられた場合は true、開いているモーダルがなければ false
  */
 export function handleModalEscapeKey(e = null) {
+  const cacheModal = document.getElementById('cache-settings-modal');
+  if (cacheModal && cacheModal.classList.contains('show')) {
+    if (e) e.preventDefault();
+    closeCacheSettingsModal();
+    return true;
+  }
   const diffModal = document.getElementById('diff-modal');
   if (diffModal && diffModal.classList.contains('show')) {
     if (e) e.preventDefault();

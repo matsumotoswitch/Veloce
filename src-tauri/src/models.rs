@@ -207,6 +207,23 @@ pub struct CacheInfo {
     pub total_size_bytes: u64,
 }
 
+/// データフォルダの解決状態（ポインタ設定・フォールバック状態を含む）
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct DataFolderStatus {
+    pub effective_path: String,
+    pub default_path: String,
+    pub is_custom: bool,
+    pub fell_back: bool,
+}
+
+/// データフォルダ変更・リセットの結果
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct SetDataFolderResult {
+    pub new_path: String,
+    pub migrated: bool,
+    pub restart_required: bool,
+}
+
 /// DB非同期書き込みメッセージ
 pub enum DbMsg {
     SaveThumbnail {

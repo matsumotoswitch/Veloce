@@ -568,8 +568,36 @@ window.veloceAPI = {
   clearCache: () => invoke('clear_cache'),
   /**
    * キャッシュの情報を取得します。
+   * @returns {Promise<{ path: string, totalSizeBytes: number }>}
    */
   getCacheInfo: () => invoke('get_cache_info'),
+  /**
+   * 現在のデータフォルダ解決状態を取得します。
+   * @returns {Promise<{ effective_path: string, default_path: string, is_custom: boolean, fell_back: boolean }>}
+   */
+  getDataFolderStatus: () => invoke('get_data_folder_status'),
+  /**
+   * データフォルダ選択ダイアログを開きます。
+   * @returns {Promise<string|null>} 選択された絶対パス（キャンセル時は null）
+   */
+  pickDataFolder: () => invoke('pick_data_folder'),
+  /**
+   * データフォルダの保存先を変更します（再起動で反映）。
+   * @param {string} newPath - 新しい保存先の絶対パス
+   * @param {boolean} migrate - 既存 DB を整合移行する場合は true、新規開始する場合は false
+   * @returns {Promise<{ new_path: string, migrated: boolean, restart_required: boolean }>}
+   */
+  setDataFolder: (newPath, migrate) => invoke('set_data_folder', { newPath, migrate }),
+  /**
+   * データフォルダ設定を既定のフォルダへ戻します（再起動で反映）。
+   * @returns {Promise<{ new_path: string, migrated: boolean, restart_required: boolean }>}
+   */
+  resetDataFolder: () => invoke('reset_data_folder'),
+  /**
+   * アプリケーションを再起動します。
+   * @returns {Promise<void>}
+   */
+  restartApp: () => invoke('restart_app'),
   /**
    * 指定したパスをエクスプローラで開きます。
    */
