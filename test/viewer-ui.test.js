@@ -176,4 +176,106 @@ describe('Viewer UI Visibility', () => {
     // border-hidden クラス付与時は border: none !important となること
     expect(cssContent).toMatch(/\.viewer-body #border-overlay\.border-hidden\s*\{[^}]*border:\s*none\s*!important;/);
   });
+
+  it('should restore border overlay and window controls classes on viewer-init-session reopen after fullscreen and keep single B-key toggle working', async () => {
+    vi.resetModules();
+    const originalVeloceAPI = window.veloceAPI;
+    const originalTauri = window.__TAURI__;
+    const originalScrollTo = window.scrollTo;
+
+    try {
+      let initSessionCallback = null;
+      window.scrollTo = vi.fn();
+      window.__TAURI__ = {
+        event: {
+          listen: vi.fn((eventName, cb) => {
+            if (eventName === 'viewer-init-session') {
+              initSessionCallback = cb;
+            }
+            return Promise.resolve(() => {});
+          })
+        }
+      };
+      window.veloceAPI = {
+        convertFileSrc: (p) => `asset://localhost/${encodeURIComponent(p)}`,
+        showWindow: vi.fn().mockResolvedValue(true),
+        isViewerMaximized: vi.fn().mockResolvedValue(false),
+        getAllRatings: vi.fn().mockResolvedValue({}),
+        getViewerImage: vi.fn().mockResolvedValue(null),
+        getVideoServerPort: vi.fn().mockResolvedValue(1234),
+        getVideoServerToken: vi.fn().mockResolvedValue('test'),
+        notifyViewerPoolReady: vi.fn().mockResolvedValue(undefined)
+      };
+
+      document.body.innerHTML = `
+        <img id="viewer-img" decoding="async" src="" alt="">
+        <div id="border-overlay"></div>
+        <div id="window-controls"></div>
+      `;
+
+      const { viewerState } = await import('../src/viewer/viewer-state.js');
+      const { handleCloseViewer } = await import('../src/viewer/viewer.js');
+
+      window.dispatchEvent(new Event('DOMContentLoaded'));
+      await vi.waitFor(() => {
+        expect(typeof initSessionCallback).toBe('function');
+      });
+      await new Promise((r) => setTimeout(r, 30));
+
+      const borderOverlay = document.getElementById('border-overlay');
+      const windowControls = document.getElementById('window-controls');
+
+      // 1. フルスクリーン突入時と同等の DOM 状態（isBorderVisible は true のままクラスだけ付与された状態）を再現
+      viewerState.isBorderVisible = true;
+      viewerState.isFullscreen = true;
+      borderOverlay.classList.add('border-hidden');
+      windowControls.classList.add('fs-hidden');
+
+      // 2. プール再利用時の viewer-init-session を実行（Step 1）
+      await initSessionCallback({
+        payload: {
+          index: 0,
+          path: 'C:\\images\\reopen.png',
+          total: 1,
+          chunkStart: 0,
+          chunk: ['C:\\images\\reopen.png']
+        }
+      });
+
+      // 再オープン後に残存クラスが除去され、ボーダー表示が復帰していること
+      expect(viewerState.isFullscreen).toBe(false);
+      expect(borderOverlay.classList.contains('border-hidden')).toBe(false);
+      expect(windowControls.classList.contains('fs-hidden')).toBe(false);
+      expect(windowControls.classList.contains('controls-hidden')).toBe(false);
+
+      // 3. B キー1回で非表示、もう1回で表示へ1回ずつ切り替わること
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'b', bubbles: true }));
+      expect(viewerState.isBorderVisible).toBe(false);
+      expect(borderOverlay.classList.contains('border-hidden')).toBe(true);
+      expect(windowControls.classList.contains('controls-hidden')).toBe(true);
+
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'b', bubbles: true }));
+      expect(viewerState.isBorderVisible).toBe(true);
+      expect(borderOverlay.classList.contains('border-hidden')).toBe(false);
+      expect(windowControls.classList.contains('controls-hidden')).toBe(false);
+
+      // 4. フルスクリーン状態のままクローズした場合でも handleCloseViewer がクラスを除去すること（Step 2）
+      viewerState.isFullscreen = true;
+      borderOverlay.classList.add('border-hidden');
+      windowControls.classList.add('fs-hidden');
+
+      handleCloseViewer();
+
+      expect(viewerState.isFullscreen).toBe(false);
+      expect(borderOverlay.classList.contains('border-hidden')).toBe(false);
+      expect(windowControls.classList.contains('fs-hidden')).toBe(false);
+      expect(windowControls.classList.contains('controls-hidden')).toBe(false);
+
+      await new Promise((r) => setTimeout(r, 20));
+    } finally {
+      window.veloceAPI = originalVeloceAPI;
+      window.__TAURI__ = originalTauri;
+      window.scrollTo = originalScrollTo;
+    }
+  });
 });

@@ -390,6 +390,7 @@ export function handleCloseViewer() {
   viewerState.flipY = 1;
   viewerState.isImmersiveArranged = false;
   viewerState.isFullscreen = false;
+  viewerUI.applyBorderVisibility();
   viewerState.compensateScale = 1.0;
   if (viewerState.isMetadataVisible && typeof toggleMetadataOverlay === 'function') {
     toggleMetadataOverlay(false);
@@ -460,6 +461,7 @@ window.addEventListener('DOMContentLoaded', async () => {
           viewerState.flipY = 1;
           viewerState.isImmersiveArranged = false;
           viewerState.isFullscreen = false;
+          viewerUI.applyBorderVisibility();
           viewerState.compensateScale = 1.0;
           if (viewerState.isMetadataVisible && typeof toggleMetadataOverlay === 'function') {
             toggleMetadataOverlay(false);
