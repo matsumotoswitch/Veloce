@@ -24,7 +24,8 @@ import {
   getDirectorReferencePresentation,
   getDirectorReferenceStrengthPercent,
   getVibeTransferStrengthPercent,
-  getImg2ImgValuePercent
+  getImg2ImgValuePercent,
+  formatRawMetadataText
 } from '../common/metadata-format.js';
 
 const CHIP_HINT_INCLUDE = 'クリックでコピー / Shift+クリックでフィルタ切替';
@@ -39,10 +40,205 @@ let _inspectorDelegationInit = false;
 let _inspectorDelegationOptions = {};
 let _currentInspectorRenderSeq = 0;
 
+// --- RAW Metadata Cache (パス単位、失敗時はキャッシュしない) ---
+const rawMetadataCache = new Map();
+const RAW_METADATA_CACHE_MAX = 200;
+const RAW_METADATA_SUPPORTED_EXT_RE = /\.(?:png|jpe?g|webp)$/i;
+
+function isRawMetadataSupportedPath(filePath) {
+  return typeof filePath === 'string' && RAW_METADATA_SUPPORTED_EXT_RE.test(filePath);
+}
+
 export function resetInspectorDelegationForTest() {
   _inspectorDelegationInit = false;
   _inspectorDelegationOptions = {};
   _currentInspectorRenderSeq = 0;
+  rawMetadataCache.clear();
+}
+
+/**
+ * インスペクター末尾の RAWメタデータ専用セクション要素を DOM から除去する
+ */
+function removeRawMetadataSection() {
+  const existing = document.getElementById('inspector-raw-metadata-section');
+  if (existing && existing.parentNode) {
+    existing.parentNode.removeChild(existing);
+  }
+}
+
+/**
+ * RAW メタデータ取得結果を本体コンテナへ描画する
+ * @param {HTMLElement} bodyEl
+ * @param {{ format?: string, entries?: Array<{ label: string, kind: string, text: string }> } | null} result
+ */
+function renderRawMetadataEntries(bodyEl, result) {
+  bodyEl.replaceChildren();
+  const entries = (result && Array.isArray(result.entries)) ? result.entries : [];
+
+  const frag = document.createDocumentFragment();
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (!entry || typeof entry !== 'object') continue;
+
+    const formatted = formatRawMetadataText(entry.text);
+
+    const entryEl = document.createElement('div');
+    entryEl.className = 'inspector-raw-meta-entry';
+
+    const headerEl = document.createElement('div');
+    headerEl.className = 'inspector-raw-meta-entry-header';
+
+    const metaEl = document.createElement('div');
+    metaEl.className = 'inspector-raw-meta-entry-meta';
+
+    const labelEl = document.createElement('span');
+    labelEl.className = 'inspector-raw-meta-entry-label';
+    labelEl.textContent = entry.label ? String(entry.label) : '';
+    metaEl.appendChild(labelEl);
+
+    if (entry.kind) {
+      const kindEl = document.createElement('span');
+      kindEl.className = 'inspector-raw-meta-entry-kind';
+      kindEl.textContent = String(entry.kind);
+      metaEl.appendChild(kindEl);
+    }
+
+    const copyBtn = document.createElement('span');
+    copyBtn.className = 'diff-copy-btn';
+    copyBtn.setAttribute('data-copy-text', formatted.fullText);
+    copyBtn.innerHTML = UIManager.ICONS.COPY;
+
+    headerEl.appendChild(metaEl);
+    headerEl.appendChild(copyBtn);
+
+    const preEl = document.createElement('pre');
+    preEl.className = 'inspector-raw-meta-pre';
+    preEl.textContent = formatted.displayText;
+
+    entryEl.appendChild(headerEl);
+    entryEl.appendChild(preEl);
+    frag.appendChild(entryEl);
+  }
+
+  bodyEl.appendChild(frag);
+}
+
+/**
+ * 埋め込みテキストメタデータが存在する場合のみ、インスペクター末尾へ
+ * 折りたたみ状態の「RAWメタデータ」専用セクション要素を生成する（DOM Pool 非対象）。
+ * 本文 DOM と JSON 整形は初回展開時に遅延構築する。
+ * @param {{ format?: string, entries: Array<{ label: string, kind: string, text: string }> }} result
+ * @returns {HTMLDivElement}
+ */
+function createRawMetadataSection(result) {
+  const section = document.createElement('div');
+  section.id = 'inspector-raw-metadata-section';
+  section.className = 'inspector-section inspector-raw-meta-section';
+
+  const h3 = document.createElement('h3');
+  h3.className = 'inspector-section-h3 inspector-raw-meta-header';
+
+  const toggleBtn = document.createElement('button');
+  toggleBtn.type = 'button';
+  toggleBtn.className = 'inspector-raw-meta-toggle';
+  toggleBtn.setAttribute('aria-expanded', 'false');
+
+  const chevron = document.createElement('span');
+  chevron.className = 'inspector-raw-meta-chevron';
+  chevron.innerHTML = UIManager.ICONS.CHEVRON_RIGHT;
+
+  const titleText = document.createElement('span');
+  titleText.textContent = 'RAWメタデータ';
+
+  toggleBtn.appendChild(chevron);
+  toggleBtn.appendChild(titleText);
+  h3.appendChild(toggleBtn);
+
+  const bodyEl = document.createElement('div');
+  bodyEl.className = 'inspector-raw-meta-body is-hidden';
+
+  section.appendChild(h3);
+  section.appendChild(bodyEl);
+
+  let isOpen = false;
+  let hasRendered = false;
+
+  toggleBtn.addEventListener('click', () => {
+    isOpen = !isOpen;
+    section.classList.toggle('is-open', isOpen);
+    toggleBtn.setAttribute('aria-expanded', String(isOpen));
+    bodyEl.classList.toggle('is-hidden', !isOpen);
+
+    if (isOpen && !hasRendered) {
+      hasRendered = true;
+      renderRawMetadataEntries(bodyEl, result);
+    }
+  });
+
+  return section;
+}
+
+/**
+ * RAW メタデータ専用セクションをスペーサー直前へ挿入する
+ * @param {HTMLElement} container
+ * @param {{ format?: string, entries: Array<{ label: string, kind: string, text: string }> }} result
+ */
+function mountRawMetadataSection(container, result) {
+  if (!result || !Array.isArray(result.entries) || result.entries.length === 0) {
+    return;
+  }
+  removeRawMetadataSection();
+  const rawSection = createRawMetadataSection(result);
+  const spacer = document.getElementById('inspector-bottom-spacer');
+  if (spacer && spacer.parentNode === container) {
+    container.insertBefore(rawSection, spacer);
+    spacer.style.display = 'block';
+  } else {
+    container.appendChild(rawSection);
+  }
+}
+
+/**
+ * 対象画像に埋め込みテキストメタデータが存在するか非同期に確認し、
+ * 1件以上存在する場合のみ「RAWメタデータ」セクションを末尾に追加する。
+ * 0件（メタデータなし）や未対応形式の場合はセクション自体を表示しない。
+ * @param {HTMLElement} container
+ * @param {string} filePath
+ * @param {number} renderSeq
+ */
+function attachRawMetadataSectionIfPresent(container, filePath, renderSeq) {
+  if (!isRawMetadataSupportedPath(filePath)) {
+    return;
+  }
+
+  if (rawMetadataCache.has(filePath)) {
+    const cached = rawMetadataCache.get(filePath);
+    mountRawMetadataSection(container, cached);
+    return;
+  }
+
+  if (!window.veloceAPI || typeof window.veloceAPI.getRawMetadata !== 'function') {
+    return;
+  }
+
+  Promise.resolve(window.veloceAPI.getRawMetadata(filePath))
+    .then((result) => {
+      if (renderSeq !== _currentInspectorRenderSeq) {
+        return;
+      }
+      const normalized = (result && Array.isArray(result.entries))
+        ? result
+        : { format: '', entries: [] };
+      if (rawMetadataCache.size >= RAW_METADATA_CACHE_MAX) {
+        const oldestKey = rawMetadataCache.keys().next().value;
+        rawMetadataCache.delete(oldestKey);
+      }
+      rawMetadataCache.set(filePath, normalized);
+      mountRawMetadataSection(container, normalized);
+    })
+    .catch((err) => {
+      console.error('Failed to load raw metadata:', err);
+    });
 }
 
 export function getCurrentInspectorRenderSeqForTest() {
@@ -157,6 +353,7 @@ export function clearMetadataUI() {
   }
 
   resetInspectorPools();
+  removeRawMetadataSection();
 
   const emptyInspectorMsg = document.getElementById('inspector-empty');
   if (emptyInspectorMsg) {
@@ -194,6 +391,7 @@ export async function renderMultipleSelectionSummary() {
 
   // DOM Pool の再利用インデックスをリセットし、前回のセクション・タグをクリーンアップ
   resetInspectorPools();
+  removeRawMetadataSection();
 
   const count = appState.selection.size;
   const total = appState.totalCount || count;
@@ -410,6 +608,7 @@ export async function renderMetadata(file, options = {}) {
     const termsRegex = terms.length > 0 ? createSearchTermsRegex(terms) : null;
 
     resetInspectorPools();
+    removeRawMetadataSection();
 
     const badge = container.querySelector('.inspector-location-badge');
     if (badge) badge.remove();
@@ -497,8 +696,8 @@ export async function renderMetadata(file, options = {}) {
 
           // 背景画像（サムネイルまたは元画像URL）
           const thumbUrl = (appState?.thumbnailUrls?.get(file.path)) ||
-                           (window.appState?.thumbnailUrls?.get(file.path)) ||
-                           (typeof window.veloceAPI?.convertFileSrc === 'function' ? window.veloceAPI.convertFileSrc(file.path) : '') || '';
+            (window.appState?.thumbnailUrls?.get(file.path)) ||
+            (typeof window.veloceAPI?.convertFileSrc === 'function' ? window.veloceAPI.convertFileSrc(file.path) : '') || '';
           if (thumbUrl) {
             const bgImg = document.createElement('img');
             bgImg.className = 'inspector-position-bg-img';
@@ -631,7 +830,7 @@ export async function renderMetadata(file, options = {}) {
         const validTransfers = section.transfers.filter(
           item => item && typeof item === 'object' &&
             ((typeof item.strength === 'number' && Number.isFinite(item.strength)) ||
-             (typeof item.informationExtracted === 'number' && Number.isFinite(item.informationExtracted)))
+              (typeof item.informationExtracted === 'number' && Number.isFinite(item.informationExtracted)))
         );
         const hasAnyInfo = validTransfers.some(
           item => typeof item.informationExtracted === 'number' && Number.isFinite(item.informationExtracted)
@@ -898,6 +1097,10 @@ export async function renderMetadata(file, options = {}) {
       container.appendChild(spacer);
     } else {
       spacer.style.display = 'none';
+    }
+
+    if (file && file.path) {
+      attachRawMetadataSectionIfPresent(container, file.path, renderSeq);
     }
 
     initInspectorDelegation(options);

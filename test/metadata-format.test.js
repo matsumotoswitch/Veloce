@@ -13,7 +13,10 @@ import {
   getVibeTransferStrengthPercent,
   getImg2ImgValuePercent,
   formatVibeTransfersSummary,
-  formatImg2ImgSummary
+  formatImg2ImgSummary,
+  formatRawMetadataText,
+  RAW_JSON_STRING_TRUNCATE_LENGTH,
+  RAW_TEXT_TRUNCATE_LENGTH
 } from '../src/common/metadata-format.js';
 
 describe('Metadata Format Utils', () => {
@@ -987,6 +990,48 @@ describe('Metadata Format Utils', () => {
         expect(vibeIdx).toBe(prIdx + 1);
         expect(img2imgIdx).toBe(vibeIdx + 1);
         expect(img2imgIdx).toBeLessThan(sizeIdx);
+      });
+    });
+
+    describe('formatRawMetadataText (RAW メタデータ整形・省略)', () => {
+      it('should pretty-print JSON with 2-space indent and keep short values intact', () => {
+        const res = formatRawMetadataText('{"prompt":"1girl","steps":28,"nested":{"flag":true}}');
+        expect(res.isJson).toBe(true);
+        const expected = JSON.stringify({ prompt: '1girl', steps: 28, nested: { flag: true } }, null, 2);
+        expect(res.fullText).toBe(expected);
+        expect(res.displayText).toBe(expected);
+      });
+
+      it('should truncate long string values inside JSON for displayText while keeping fullText complete', () => {
+        const longEncoded = 'A'.repeat(RAW_JSON_STRING_TRUNCATE_LENGTH + 50);
+        const raw = JSON.stringify({
+          prompt: '1girl',
+          reference_image_multiple: [longEncoded]
+        });
+
+        const res = formatRawMetadataText(raw);
+        expect(res.isJson).toBe(true);
+        expect(res.fullText).toContain(longEncoded);
+        expect(res.displayText).not.toContain(longEncoded);
+        expect(res.displayText).toContain(`${'A'.repeat(80)}…（全${longEncoded.length}文字）`);
+        expect(res.displayText).toContain('"prompt": "1girl"');
+      });
+
+      it('should truncate long non-JSON text for displayText while preserving fullText', () => {
+        const longXml = '<x>' + 'B'.repeat(RAW_TEXT_TRUNCATE_LENGTH + 123) + '</x>';
+        const res = formatRawMetadataText(longXml);
+        expect(res.isJson).toBe(false);
+        expect(res.fullText).toBe(longXml);
+        expect(res.displayText).toBe(
+          `${longXml.slice(0, RAW_TEXT_TRUNCATE_LENGTH)}…（全${longXml.length}文字）`
+        );
+      });
+
+      it('should return short non-JSON text unchanged', () => {
+        const res = formatRawMetadataText('NovelAI Diffusion V5');
+        expect(res.isJson).toBe(false);
+        expect(res.fullText).toBe('NovelAI Diffusion V5');
+        expect(res.displayText).toBe('NovelAI Diffusion V5');
       });
     });
   });

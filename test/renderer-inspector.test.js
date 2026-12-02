@@ -587,6 +587,91 @@ describe('renderer-inspector.js', () => {
 
       delete window.veloceAPI;
     });
+
+    it('should show collapsed RAWメタデータ section only when embedded text exists, lazily render entries on expand, copy fullText, and hide section when empty', async () => {
+      resetInspectorDelegationForTest();
+      const longEncoded = 'X'.repeat(260);
+      const commentJson = JSON.stringify({ prompt: '1girl', reference_image_multiple: [longEncoded] });
+      const getRawMetadata = vi.fn().mockResolvedValue({
+        format: 'PNG',
+        entries: [
+          { label: 'Title', kind: 'tEXt', text: 'AI generated image' },
+          { label: 'Comment', kind: 'tEXt', text: commentJson }
+        ]
+      });
+
+      window.veloceAPI = {
+        parseMetadata: vi.fn().mockResolvedValue({
+          prompt: '1girl',
+          source: 'NovelAI Diffusion V5',
+          params: {}
+        }),
+        getRawMetadata
+      };
+
+      await renderMetadata({ path: 'C:\\test\\raw_sample.png', width: 832, height: 1216 });
+
+      // 埋め込みテキストがある画像では末尾（スペーサー直前）に折りたたみ状態で追加されること
+      await vi.waitFor(() => {
+        expect(document.getElementById('inspector-raw-metadata-section')).not.toBeNull();
+      });
+      const rawSec = document.getElementById('inspector-raw-metadata-section');
+      const spacer = document.getElementById('inspector-bottom-spacer');
+      expect(rawSec.nextElementSibling).toBe(spacer);
+
+      const toggleBtn = rawSec.querySelector('.inspector-raw-meta-toggle');
+      const bodyEl = rawSec.querySelector('.inspector-raw-meta-body');
+      expect(toggleBtn.getAttribute('aria-expanded')).toBe('false');
+      expect(bodyEl.classList.contains('is-hidden')).toBe(true);
+      // 折りたたみ時点では本文 DOM は未構築であること（遅延描画）
+      expect(bodyEl.children.length).toBe(0);
+
+      // 展開で2エントリが描画され、長い値は省略表示・コピーは全文であること
+      toggleBtn.click();
+      expect(toggleBtn.getAttribute('aria-expanded')).toBe('true');
+      expect(bodyEl.classList.contains('is-hidden')).toBe(false);
+
+      const entries = Array.from(bodyEl.querySelectorAll('.inspector-raw-meta-entry'));
+      expect(entries).toHaveLength(2);
+      expect(entries[0].querySelector('.inspector-raw-meta-entry-label')?.textContent).toBe('Title');
+      expect(entries[0].querySelector('.inspector-raw-meta-entry-kind')?.textContent).toBe('tEXt');
+      expect(entries[0].querySelector('.inspector-raw-meta-pre')?.textContent).toBe('AI generated image');
+
+      const commentPre = entries[1].querySelector('.inspector-raw-meta-pre');
+      const commentCopyBtn = entries[1].querySelector('.diff-copy-btn');
+      expect(commentPre.textContent).toContain(`${'X'.repeat(80)}…（全260文字）`);
+      expect(commentPre.textContent).not.toContain(longEncoded);
+      expect(commentCopyBtn.getAttribute('data-copy-text')).toContain(longEncoded);
+
+      // 同じ画像を再描画してもキャッシュが使われ、IPC は再呼び出しされず折りたたみに戻ること
+      await renderMetadata({ path: 'C:\\test\\raw_sample.png', width: 832, height: 1216 });
+      expect(getRawMetadata).toHaveBeenCalledTimes(1);
+      const cachedRawSec = document.getElementById('inspector-raw-metadata-section');
+      expect(cachedRawSec).not.toBeNull();
+      expect(cachedRawSec.querySelector('.inspector-raw-meta-toggle')?.getAttribute('aria-expanded')).toBe('false');
+
+      // 埋め込みテキストが無い画像（entries: []）では RAWメタデータ セクション自体が表示されないこと
+      getRawMetadata.mockResolvedValueOnce({ format: 'JPEG', entries: [] });
+      await renderMetadata({ path: 'C:\\test\\photo_no_meta.jpg', width: 1000, height: 800 });
+      await vi.waitFor(() => {
+        expect(getRawMetadata).toHaveBeenCalledWith('C:\\test\\photo_no_meta.jpg');
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(document.getElementById('inspector-raw-metadata-section')).toBeNull();
+
+      // 非対象拡張子（MP4 等）では IPC も呼ばずセクションも出ないこと
+      await renderMetadata({ path: 'C:\\test\\movie.mp4', width: 1280, height: 720 });
+      expect(getRawMetadata).toHaveBeenCalledTimes(2);
+      expect(document.getElementById('inspector-raw-metadata-section')).toBeNull();
+
+      // clearMetadataUI で RAW セクションが確実に除去されること
+      await renderMetadata({ path: 'C:\\test\\raw_sample.png', width: 832, height: 1216 });
+      expect(document.getElementById('inspector-raw-metadata-section')).not.toBeNull();
+      clearMetadataUI();
+      expect(document.getElementById('inspector-raw-metadata-section')).toBeNull();
+
+      delete window.veloceAPI;
+    });
   });
 
   describe('initInspectorDelegation & Header Path Context Menu', () => {

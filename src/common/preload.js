@@ -572,6 +572,12 @@ window.veloceAPI = {
    */
   getCacheInfo: () => invoke('get_cache_info'),
   /**
+   * 画像ファイル（PNG / JPEG / WebP）の生テキストメタデータを出現順で取得します。
+   * @param {string} filePath - 対象ファイルの絶対パス
+   * @returns {Promise<{ format: string, entries: Array<{ label: string, kind: string, text: string }> }>}
+   */
+  getRawMetadata: (filePath) => invoke('get_raw_metadata', { filePath }),
+  /**
    * 現在のデータフォルダ解決状態を取得します。
    * @returns {Promise<{ effective_path: string, default_path: string, is_custom: boolean, fell_back: boolean }>}
    */

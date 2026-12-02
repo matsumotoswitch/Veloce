@@ -382,6 +382,110 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* --- RAWメタデータ セクション --- */
+.inspector-raw-meta-section {
+  margin-bottom: 15px;
+}
+
+.inspector-raw-meta-header {
+  justify-content: flex-start;
+}
+
+.inspector-raw-meta-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-color);
+  font-family: inherit;
+  font-size: var(--font-size-xs);
+  cursor: pointer;
+  line-height: 22px;
+  user-select: none;
+}
+
+.inspector-raw-meta-toggle:hover {
+  color: var(--text-light);
+}
+
+.inspector-raw-meta-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform 0.15s ease;
+}
+
+.inspector-raw-meta-section.is-open .inspector-raw-meta-chevron {
+  transform: rotate(90deg);
+}
+
+.inspector-raw-meta-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.inspector-raw-meta-entry {
+  background-color: var(--prompt-bg);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-xs);
+  overflow: hidden;
+}
+
+.inspector-raw-meta-entry-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px;
+  background-color: var(--sunken-bg);
+  border-bottom: 1px solid var(--border-color);
+}
+
+.inspector-raw-meta-entry-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.inspector-raw-meta-entry-label {
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  color: var(--text-color);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.inspector-raw-meta-entry-kind {
+  font-family: var(--font-family-mono);
+  font-size: 11px;
+  color: rgba(var(--text-rgb), 0.75);
+  background-color: rgba(var(--overlay-rgb), 0.08);
+  padding: 1px 5px;
+  border-radius: var(--radius-xs);
+  flex-shrink: 0;
+}
+
+.inspector-raw-meta-pre {
+  margin: 0;
+  padding: 8px;
+  font-family: var(--font-family-mono);
+  font-size: var(--font-size-xs);
+  line-height: 1.45;
+  color: var(--text-color);
+  white-space: pre;
+  overflow-x: auto;
+  overflow-y: auto;
+  max-height: 320px;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
 /* インスペクター最下部スペーサー（スクロール終端での余白を確実に確保） */
 .inspector-bottom-spacer {
   height: 20px;

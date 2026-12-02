@@ -1131,6 +1131,105 @@ pub(crate) fn build_metadata_cache_row(
     }
 }
 
+/// PNG テキストチャンク（tEXt / zTXt / iTXt）の共通デコード処理。
+/// キーワード・チャンク種別・展開済みテキストを返す。
+fn decode_png_text_chunk(chunk_type: &[u8], data: &[u8]) -> Option<(String, &'static str, String)> {
+    if chunk_type == b"tEXt" {
+        let null_idx = data.iter().position(|&b| b == 0)?;
+        let keyword = String::from_utf8_lossy(&data[..null_idx]).to_string();
+        let text = String::from_utf8_lossy(&data[null_idx + 1..]).to_string();
+        return Some((keyword, "tEXt", text));
+    }
+    if chunk_type == b"zTXt" {
+        let null_idx = data.iter().position(|&b| b == 0)?;
+        let keyword = String::from_utf8_lossy(&data[..null_idx]).to_string();
+        if null_idx + 2 <= data.len() && data[null_idx + 1] == 0 {
+            use std::io::Read;
+            let compressed_data = &data[null_idx + 2..];
+            let decoder = flate2::read::ZlibDecoder::new(compressed_data);
+            let mut limited = decoder.take(10 * 1024 * 1024);
+            let mut decompressed = Vec::new();
+            if limited.read_to_end(&mut decompressed).is_ok() && !decompressed.is_empty() {
+                let text = String::from_utf8_lossy(&decompressed).to_string();
+                return Some((keyword, "zTXt", text));
+            }
+        }
+        return None;
+    }
+    if chunk_type == b"iTXt" {
+        let null_idx = data.iter().position(|&b| b == 0)?;
+        let keyword = String::from_utf8_lossy(&data[..null_idx]).to_string();
+        let mut off = null_idx + 1;
+        if off + 2 <= data.len() {
+            let comp_flag = data[off];
+            off += 2;
+            if let Some(n1) = data[off..].iter().position(|&b| b == 0) {
+                off += n1 + 1; // skip lang tag
+                if let Some(n2) = data[off..].iter().position(|&b| b == 0) {
+                    off += n2 + 1; // skip trans keyword
+                    let text_data = &data[off..];
+                    let text = if comp_flag == 1 {
+                        use std::io::Read;
+                        let decoder = flate2::read::ZlibDecoder::new(text_data);
+                        let mut limited = decoder.take(10 * 1024 * 1024);
+                        let mut s = String::new();
+                        limited.read_to_string(&mut s).unwrap_or_default();
+                        s
+                    } else {
+                        String::from_utf8_lossy(text_data).to_string()
+                    };
+                    return Some((keyword, "iTXt", text));
+                }
+            }
+        }
+        return None;
+    }
+    None
+}
+
+/// PNG ファイルを先頭から走査し、テキストチャンクをファイル内出現順で収集しつつ IHDR 寸法・色タイプも取得する。
+fn scan_png_chunks_ordered(
+    buffer: &[u8],
+) -> (Vec<(String, &'static str, String)>, u32, u32, u8) {
+    let mut ordered = Vec::new();
+    let mut width = 0;
+    let mut height = 0;
+    let mut color_type = 0u8;
+
+    if buffer.len() >= 8 && buffer[0..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
+        let mut offset = 8;
+        while offset + 8 <= buffer.len() {
+            let len = u32::from_be_bytes(
+                buffer[offset..offset + 4]
+                    .try_into()
+                    .unwrap_or_default(),
+            ) as usize;
+            if len > 100_000_000 || offset + 8 + len + 4 > buffer.len() {
+                break;
+            }
+
+            let chunk_type = &buffer[offset + 4..offset + 8];
+            let data = &buffer[offset + 8..offset + 8 + len];
+
+            if chunk_type == b"IHDR" && len >= 8 {
+                width = u32::from_be_bytes(data[0..4].try_into().unwrap_or_default());
+                height = u32::from_be_bytes(data[4..8].try_into().unwrap_or_default());
+                if len >= 10 {
+                    color_type = data[9];
+                }
+            } else if let Some(decoded) = decode_png_text_chunk(chunk_type, data) {
+                ordered.push(decoded);
+            } else if chunk_type == b"IEND" {
+                break;
+            }
+
+            offset += 8 + len + 4; // 4 (len) + 4 (type) + len (data) + 4 (crc)
+        }
+    }
+
+    (ordered, width, height, color_type)
+}
+
 pub(crate) fn parse_png_chunks_with_dimensions_and_types(
     path: &str,
 ) -> (
@@ -1147,89 +1246,173 @@ pub(crate) fn parse_png_chunks_with_dimensions_and_types(
     let mut color_type = 0u8;
     if let Ok(file) = std::fs::File::open(path) {
         if let Ok(mmap) = unsafe { memmap2::MmapOptions::new().map(&file) } {
-            let buffer = &mmap[..];
-            if buffer.len() >= 8 && buffer[0..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
-                let mut offset = 8;
-                while offset + 8 <= buffer.len() {
-                    let len = u32::from_be_bytes(
-                        buffer[offset..offset + 4]
-                            .try_into()
-                            .unwrap_or_default(),
-                    ) as usize;
-                    if len > 100_000_000 || offset + 8 + len + 4 > buffer.len() {
-                        break;
-                    }
-
-                    let chunk_type = &buffer[offset + 4..offset + 8];
-                    let data = &buffer[offset + 8..offset + 8 + len];
-
-                    if chunk_type == b"IHDR" && len >= 8 {
-                        width = u32::from_be_bytes(data[0..4].try_into().unwrap_or_default());
-                        height = u32::from_be_bytes(data[4..8].try_into().unwrap_or_default());
-                        if len >= 10 {
-                            color_type = data[9];
-                        }
-                    } else if chunk_type == b"tEXt" {
-                        if let Some(null_idx) = data.iter().position(|&b| b == 0) {
-                            let keyword = String::from_utf8_lossy(&data[..null_idx]).to_string();
-                            let text = String::from_utf8_lossy(&data[null_idx + 1..]).to_string();
-                            chunk_types.insert(keyword.clone(), "tEXt");
-                            chunks.insert(keyword, text);
-                        }
-                    } else if chunk_type == b"zTXt" {
-                        if let Some(null_idx) = data.iter().position(|&b| b == 0) {
-                            let keyword = String::from_utf8_lossy(&data[..null_idx]).to_string();
-                            if null_idx + 2 <= data.len() && data[null_idx + 1] == 0 {
-                                use std::io::Read;
-                                let compressed_data = &data[null_idx + 2..];
-                                let decoder = flate2::read::ZlibDecoder::new(compressed_data);
-                                let mut limited = decoder.take(10 * 1024 * 1024);
-                                let mut decompressed = Vec::new();
-                                if limited.read_to_end(&mut decompressed).is_ok() && !decompressed.is_empty() {
-                                    let text = String::from_utf8_lossy(&decompressed).to_string();
-                                    chunk_types.insert(keyword.clone(), "zTXt");
-                                    chunks.insert(keyword, text);
-                                }
-                            }
-                        }
-                    } else if chunk_type == b"iTXt" {
-                        if let Some(null_idx) = data.iter().position(|&b| b == 0) {
-                            let keyword = String::from_utf8_lossy(&data[..null_idx]).to_string();
-                            let mut off = null_idx + 1;
-                            if off + 2 <= data.len() {
-                                 let comp_flag = data[off];
-                                off += 2;
-                                if let Some(n1) = data[off..].iter().position(|&b| b == 0) {
-                                    off += n1 + 1; // skip lang tag
-                                    if let Some(n2) = data[off..].iter().position(|&b| b == 0) {
-                                        off += n2 + 1; // skip trans keyword
-                                        let text_data = &data[off..];
-                                        let text = if comp_flag == 1 {
-                                            use std::io::Read;
-                                            let decoder = flate2::read::ZlibDecoder::new(text_data);
-                                            let mut limited = decoder.take(10 * 1024 * 1024);
-                                            let mut s = String::new();
-                                            limited.read_to_string(&mut s).unwrap_or_default();
-                                            s
-                                        } else {
-                                            String::from_utf8_lossy(text_data).to_string()
-                                        };
-                                        chunk_types.insert(keyword.clone(), "iTXt");
-                                        chunks.insert(keyword, text);
-                                    }
-                                }
-                            }
-                        }
-                    } else if chunk_type == b"IEND" {
-                        break;
-                    }
-
-                    offset += 8 + len + 4; // 4 (len) + 4 (type) + len (data) + 4 (crc)
-                }
+            let (ordered, w, h, ct) = scan_png_chunks_ordered(&mmap[..]);
+            width = w;
+            height = h;
+            color_type = ct;
+            for (keyword, kind, text) in ordered {
+                chunk_types.insert(keyword.clone(), kind);
+                chunks.insert(keyword, text);
             }
         }
     }
     (chunks, chunk_types, width, height, color_type)
+}
+
+/// JPEG バッファから APP1 XMP パケットの XML テキスト全文を出現順で抽出する
+fn scan_jpeg_raw_xmp(buffer: &[u8]) -> Vec<crate::models::RawMetadataEntry> {
+    const XMP_HEADER: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+    let mut entries = Vec::new();
+    if buffer.len() < 2 || buffer[0] != 0xFF || buffer[1] != 0xD8 {
+        return entries;
+    }
+
+    let mut offset = 2;
+    while offset + 2 <= buffer.len() {
+        if buffer[offset] != 0xFF {
+            break;
+        }
+        while offset < buffer.len() && buffer[offset] == 0xFF {
+            offset += 1;
+        }
+        if offset >= buffer.len() {
+            break;
+        }
+        let marker = buffer[offset];
+        offset += 1;
+
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        if (0xD0..=0xD8).contains(&marker) || marker == 0x01 || marker == 0x00 {
+            continue;
+        }
+        if offset + 2 > buffer.len() {
+            break;
+        }
+        let length = u16::from_be_bytes([buffer[offset], buffer[offset + 1]]) as usize;
+        if length < 2 || offset + length > buffer.len() {
+            break;
+        }
+        if marker == 0xE1 {
+            let app1_data = &buffer[offset + 2..offset + length];
+            if app1_data.starts_with(XMP_HEADER) {
+                let raw_xml = String::from_utf8_lossy(&app1_data[XMP_HEADER.len()..])
+                    .trim_end_matches('\0')
+                    .to_string();
+                if !raw_xml.trim().is_empty() {
+                    entries.push(crate::models::RawMetadataEntry {
+                        label: "XMP".to_string(),
+                        kind: "XMP".to_string(),
+                        text: raw_xml,
+                    });
+                }
+            }
+        }
+        offset += length;
+    }
+
+    entries
+}
+
+/// WebP バッファから `XMP ` チャンクの XML テキスト全文を出現順で抽出する
+fn scan_webp_raw_xmp(buffer: &[u8]) -> Vec<crate::models::RawMetadataEntry> {
+    let mut entries = Vec::new();
+    if buffer.len() < 12 || &buffer[0..4] != b"RIFF" || &buffer[8..12] != b"WEBP" {
+        return entries;
+    }
+
+    let mut offset = 12;
+    while offset + 8 <= buffer.len() {
+        let chunk_id = &buffer[offset..offset + 4];
+        let chunk_size = u32::from_le_bytes(
+            buffer[offset + 4..offset + 8]
+                .try_into()
+                .unwrap_or_default(),
+        ) as usize;
+        let data_offset = offset + 8;
+        if chunk_size > 100_000_000 || data_offset + chunk_size > buffer.len() {
+            break;
+        }
+        if chunk_id == b"XMP " {
+            let raw_xml = String::from_utf8_lossy(&buffer[data_offset..data_offset + chunk_size])
+                .trim_end_matches('\0')
+                .to_string();
+            if !raw_xml.trim().is_empty() {
+                entries.push(crate::models::RawMetadataEntry {
+                    label: "XMP".to_string(),
+                    kind: "XMP".to_string(),
+                    text: raw_xml,
+                });
+            }
+        }
+        offset = data_offset + chunk_size;
+        if chunk_size % 2 != 0 {
+            offset += 1;
+        }
+    }
+
+    entries
+}
+
+/// 指定画像ファイル（PNG / JPEG / WebP）の生テキストメタデータを抽出する。
+/// 未対応形式・ファイル読み込み不可・メタデータ無し時はエラーにせず空エントリを返す。
+pub(crate) fn extract_raw_metadata(file_path: &str) -> crate::models::RawMetadataResult {
+    let empty = crate::models::RawMetadataResult {
+        format: String::new(),
+        entries: Vec::new(),
+    };
+    let file = match std::fs::File::open(file_path) {
+        Ok(f) => f,
+        Err(_) => return empty,
+    };
+    let mmap = match unsafe { memmap2::MmapOptions::new().map(&file) } {
+        Ok(m) => m,
+        Err(_) => return empty,
+    };
+    let buffer = &mmap[..];
+
+    if buffer.len() >= 8 && buffer[0..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
+        let (ordered, _, _, _) = scan_png_chunks_ordered(buffer);
+        let entries = ordered
+            .into_iter()
+            .map(|(label, kind, text)| crate::models::RawMetadataEntry {
+                label,
+                kind: kind.to_string(),
+                text,
+            })
+            .collect();
+        return crate::models::RawMetadataResult {
+            format: "PNG".to_string(),
+            entries,
+        };
+    }
+
+    if buffer.len() >= 2 && buffer[0] == 0xFF && buffer[1] == 0xD8 {
+        return crate::models::RawMetadataResult {
+            format: "JPEG".to_string(),
+            entries: scan_jpeg_raw_xmp(buffer),
+        };
+    }
+
+    if buffer.len() >= 12 && &buffer[0..4] == b"RIFF" && &buffer[8..12] == b"WEBP" {
+        return crate::models::RawMetadataResult {
+            format: "WebP".to_string(),
+            entries: scan_webp_raw_xmp(buffer),
+        };
+    }
+
+    empty
+}
+
+/// インスペクターの RAW メタデータ表示向けに、画像埋め込みテキストメタデータを出現順で取得する IPC コマンド
+#[tauri::command]
+pub async fn get_raw_metadata(
+    file_path: String,
+) -> Result<crate::models::RawMetadataResult, String> {
+    tokio::task::spawn_blocking(move || extract_raw_metadata(&file_path))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 pub(crate) fn parse_png_chunks_with_dimensions(path: &str) -> (std::collections::HashMap<String, String>, u32, u32, u8) {
@@ -4435,5 +4618,112 @@ mod tests {
             jpg_path.to_str().unwrap(), 1000, 1000, jpg_size, &pool, true,
         );
         assert!(jrow2.is_none(), "2回目はキャッシュから早期リターンすること");
+    }
+
+    #[test]
+    fn test_extract_raw_metadata_png_order_comment_empty_and_xmp() {
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+
+        let append_png_chunk = |buf: &mut Vec<u8>, ctype: &[u8; 4], data: &[u8]| {
+            buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            buf.extend_from_slice(ctype);
+            buf.extend_from_slice(data);
+            buf.extend_from_slice(&[0u8; 4]); // dummy CRC
+        };
+
+        // 1. テキストチャンク（tEXt, zTXt, iTXt）を複数持つ PNG
+        let mut png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let mut ihdr = vec![0u8; 13];
+        ihdr[0..4].copy_from_slice(&64u32.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&64u32.to_be_bytes());
+        append_png_chunk(&mut png_bytes, b"IHDR", &ihdr);
+        append_png_chunk(&mut png_bytes, b"tEXt", b"Title\0AI generated image");
+        let comment_json = r#"{"prompt":"1girl","director_reference_strengths":[1]}"#;
+        let mut comment_data = b"Comment\0".to_vec();
+        comment_data.extend_from_slice(comment_json.as_bytes());
+        append_png_chunk(&mut png_bytes, b"tEXt", &comment_data);
+        // zTXt チャンク
+        let mut ztxt_data = b"Source\0\0".to_vec();
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(b"NovelAI Diffusion V5").unwrap();
+        ztxt_data.extend_from_slice(&enc.finish().unwrap());
+        append_png_chunk(&mut png_bytes, b"zTXt", &ztxt_data);
+        // iTXt チャンク（非圧縮）
+        append_png_chunk(&mut png_bytes, b"iTXt", b"Description\0\0\0\0\0\xe3\x83\x86\xe3\x82\xb9\xe3\x83\x88");
+        append_png_chunk(&mut png_bytes, b"IEND", &[]);
+
+        let png_path = tmp.path().join("with_chunks.png");
+        std::fs::write(&png_path, &png_bytes).unwrap();
+
+        let res = extract_raw_metadata(png_path.to_str().unwrap());
+        assert_eq!(res.format, "PNG");
+        assert_eq!(res.entries.len(), 4);
+        // (a) 出現順が保持されていること
+        assert_eq!(res.entries[0].label, "Title");
+        assert_eq!(res.entries[0].kind, "tEXt");
+        assert_eq!(res.entries[0].text, "AI generated image");
+        // (b) Comment の JSON 文字列がそのまま返ること
+        assert_eq!(res.entries[1].label, "Comment");
+        assert_eq!(res.entries[1].kind, "tEXt");
+        assert_eq!(res.entries[1].text, comment_json);
+        assert_eq!(res.entries[2].label, "Source");
+        assert_eq!(res.entries[2].kind, "zTXt");
+        assert_eq!(res.entries[2].text, "NovelAI Diffusion V5");
+        assert_eq!(res.entries[3].label, "Description");
+        assert_eq!(res.entries[3].kind, "iTXt");
+        assert_eq!(res.entries[3].text, "テスト");
+
+        // 2. (c) テキストチャンクの無い PNG は空配列を返すこと
+        let mut empty_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        append_png_chunk(&mut empty_png, b"IHDR", &ihdr);
+        append_png_chunk(&mut empty_png, b"IEND", &[]);
+        let empty_png_path = tmp.path().join("empty.png");
+        std::fs::write(&empty_png_path, &empty_png).unwrap();
+        let empty_res = extract_raw_metadata(empty_png_path.to_str().unwrap());
+        assert_eq!(empty_res.format, "PNG");
+        assert!(empty_res.entries.is_empty());
+
+        // 3. JPEG APP1 XMP パケットの XML 全文がそのまま返ること
+        let xmp_xml = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF/></x:xmpmeta>"#;
+        let mut app1_payload = b"http://ns.adobe.com/xap/1.0/\0".to_vec();
+        app1_payload.extend_from_slice(xmp_xml.as_bytes());
+        let seg_len = (app1_payload.len() + 2) as u16;
+        let mut jpg_bytes = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        jpg_bytes.extend_from_slice(&seg_len.to_be_bytes());
+        jpg_bytes.extend_from_slice(&app1_payload);
+        jpg_bytes.extend_from_slice(&[0xFF, 0xD9]);
+        let jpg_path = tmp.path().join("with_xmp.jpg");
+        std::fs::write(&jpg_path, &jpg_bytes).unwrap();
+        let jpg_res = extract_raw_metadata(jpg_path.to_str().unwrap());
+        assert_eq!(jpg_res.format, "JPEG");
+        assert_eq!(jpg_res.entries.len(), 1);
+        assert_eq!(jpg_res.entries[0].label, "XMP");
+        assert_eq!(jpg_res.entries[0].kind, "XMP");
+        assert_eq!(jpg_res.entries[0].text, xmp_xml);
+
+        // 4. WebP XMP チャンクの XML 全文がそのまま返ること
+        let mut webp_body = b"WEBP".to_vec();
+        webp_body.extend_from_slice(b"XMP ");
+        webp_body.extend_from_slice(&(xmp_xml.len() as u32).to_le_bytes());
+        webp_body.extend_from_slice(xmp_xml.as_bytes());
+        if xmp_xml.len() % 2 != 0 {
+            webp_body.push(0);
+        }
+        let mut webp_bytes = b"RIFF".to_vec();
+        webp_bytes.extend_from_slice(&(webp_body.len() as u32).to_le_bytes());
+        webp_bytes.extend_from_slice(&webp_body);
+        let webp_path = tmp.path().join("with_xmp.webp");
+        std::fs::write(&webp_path, &webp_bytes).unwrap();
+        let webp_res = extract_raw_metadata(webp_path.to_str().unwrap());
+        assert_eq!(webp_res.format, "WebP");
+        assert_eq!(webp_res.entries.len(), 1);
+        assert_eq!(webp_res.entries[0].text, xmp_xml);
+
+        // 5. 未対応形式はエラーにならず空エントリを返すこと
+        let other_path = tmp.path().join("note.txt");
+        std::fs::write(&other_path, b"hello world").unwrap();
+        let other_res = extract_raw_metadata(other_path.to_str().unwrap());
+        assert!(other_res.entries.is_empty());
     }
 }

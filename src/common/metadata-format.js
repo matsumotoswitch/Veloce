@@ -119,6 +119,57 @@ const DIRECTOR_REFERENCE_PRESENTATION = {
 export const DIRECTOR_REFERENCE_MAX_STRENGTH = 5;
 export const VIBE_TRANSFER_MAX_STRENGTH = 1;
 export const IMG2IMG_MAX_VALUE = 1;
+export const RAW_JSON_STRING_TRUNCATE_LENGTH = 200;
+export const RAW_TEXT_TRUNCATE_LENGTH = 4000;
+
+/**
+ * JSON パース済みオブジェクト内の長い文字列値を表示用に省略する再帰ヘルパー。
+ * @param {unknown} value
+ * @returns {unknown}
+ */
+function truncateJsonStringValues(value) {
+  if (typeof value === 'string') {
+    if (value.length > RAW_JSON_STRING_TRUNCATE_LENGTH) {
+      return `${value.slice(0, 80)}…（全${value.length}文字）`;
+    }
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map(truncateJsonStringValues);
+  }
+  if (value && typeof value === 'object') {
+    const out = {};
+    const keys = Object.keys(value);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      out[k] = truncateJsonStringValues(value[k]);
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * 生メタデータテキストをインスペクター表示用（displayText）とコピー用全文（fullText）に整形します。
+ * JSON として解釈できる場合はインデント2で整形し、長い文字列値のみ表示用に省略します。
+ * 非 JSON テキストは長さが RAW_TEXT_TRUNCATE_LENGTH を超える場合のみ表示用に省略します。
+ * @param {unknown} text
+ * @returns {{ isJson: boolean, displayText: string, fullText: string }}
+ */
+export function formatRawMetadataText(text) {
+  const raw = (text === null || text === undefined) ? '' : String(text);
+  try {
+    const parsed = JSON.parse(raw);
+    const fullText = JSON.stringify(parsed, null, 2);
+    const displayText = JSON.stringify(truncateJsonStringValues(parsed), null, 2);
+    return { isJson: true, displayText, fullText };
+  } catch (e) {
+    const displayText = raw.length > RAW_TEXT_TRUNCATE_LENGTH
+      ? `${raw.slice(0, RAW_TEXT_TRUNCATE_LENGTH)}…（全${raw.length}文字）`
+      : raw;
+    return { isJson: false, displayText, fullText: raw };
+  }
+}
 
 /**
  * 数値と上限値からバー表示用の割合（0〜100%）を算出します。

@@ -127,6 +127,23 @@ pub struct ParseMetadataResult {
     pub metadata_source: String,
 }
 
+/// 画像ファイルに埋め込まれた生テキストメタデータの1エントリ
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RawMetadataEntry {
+    pub label: String,
+    pub kind: String,
+    pub text: String,
+}
+
+/// 画像ファイルの生テキストメタデータ取得結果
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RawMetadataResult {
+    pub format: String,
+    pub entries: Vec<RawMetadataEntry>,
+}
+
 /// フォルダ操作結果
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct FolderOperationResult {

@@ -4876,6 +4876,7 @@ fn main() {
             watcher::notify_files_batch,
             metadata::get_full_metadata_batch,
             metadata::parse_metadata,
+            metadata::get_raw_metadata,
             thumbnail::generate_thumbnail,
             thumbnail::generate_thumbnail_batch,
             thumbnail::get_cached_thumbnail_batch,
