@@ -9,6 +9,7 @@ const { LogicalSize, LogicalPosition } = tauriWindow;
  * @typedef {Object} VeloceAPI
  * @property {() => Promise<string[]>} getDrives
  * @property {(path: string) => Promise<boolean>} pathExists
+ * @property {(path: string) => Promise<'file' | 'directory' | 'missing'>} getPathType
  * @property {(path: string) => Promise<void>} loadDirectory
  * @property {(callback: (payload: {path: string, totalCount: number}) => void) => void} onDirectoryLoaded
  * @property {() => void} onSmartFolderPurged
@@ -96,6 +97,12 @@ window.veloceAPI = {
    * @returns {Promise<boolean>}
    */
   pathExists: (path) => invoke('path_exists', { path }),
+  /**
+   * 指定されたパスの種別（"file" / "directory" / "missing"）を取得します。
+   * @param {string} path - 判定対象のパス
+   * @returns {Promise<'file' | 'directory' | 'missing'>}
+   */
+  getPathType: (path) => invoke('get_path_type', { path }),
   /**
    * 指定されたパスのディレクトリのプログレッシブ読み込みを開始します。
    * 結果は onDirectoryChunk イベントで受信します。

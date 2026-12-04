@@ -575,13 +575,15 @@ input:-webkit-autofill:focus {
   margin-bottom: 10px;
 }
 
-.send-to-path-row {
+.send-to-path-row,
+.dialog-path-row {
   display: flex;
   align-items: center;
   gap: 8px;
 }
 
-.send-to-path-row .dialog-input {
+.send-to-path-row .dialog-input,
+.dialog-path-row .dialog-input {
   margin-bottom: 0;
 }
 

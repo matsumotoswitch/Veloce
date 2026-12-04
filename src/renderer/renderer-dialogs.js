@@ -19,6 +19,150 @@ import { parseSendToApps, SEND_TO_APPS_SETTING_KEY } from './renderer-file-ops.j
 let sfModalDelegated = false;
 
 /**
+ * 指定パスを保存前に検証し、期待する種別（'file' または 'directory'）との一致状態を返す。
+ *
+ * @param {string} targetPath - 検証対象パス
+ * @param {'file' | 'directory'} expect - 期待するパス種別
+ * @param {{ getPathType?: (path: string) => Promise<string> }} [deps={}] - テスト用依存差し替え
+ * @returns {Promise<'ok' | 'blocked' | 'missing'>}
+ */
+export async function checkPathBeforeSave(targetPath, expect, deps = {}) {
+  const getPathTypeFn = deps.getPathType ||
+    (typeof window !== 'undefined' && window.veloceAPI ? window.veloceAPI.getPathType : null);
+
+  if (typeof getPathTypeFn !== 'function') {
+    return 'ok';
+  }
+
+  let actualType = 'missing';
+  try {
+    actualType = await getPathTypeFn(targetPath);
+  } catch (err) {
+    console.error('Failed to check path type:', err);
+    actualType = 'missing';
+  }
+
+  if (actualType === expect) {
+    return 'ok';
+  }
+  if (
+    (expect === 'file' && actualType === 'directory') ||
+    (expect === 'directory' && actualType === 'file')
+  ) {
+    return 'blocked';
+  }
+  return 'missing';
+}
+
+/**
+ * 保存前のパスチェックを行い、ブロック時のエラーダイアログ表示および未存在時の確認ダイアログ表示を行う。
+ * - `'ok'`: そのまま保存許可
+ * - `'blocked'`: エラーダイアログ（showAlert）を表示して保存を止める
+ * - `'missing'`: 確認ダイアログ（showConfirm）で「保存する」が選ばれた場合のみ保存許可
+ *
+ * @param {string} targetPath - 検証対象パス
+ * @param {'file' | 'directory'} expect - 期待するパス種別
+ * @param {{ getPathType?: (path: string) => Promise<string>, showConfirm?: Function, showAlert?: Function }} [deps={}]
+ * @returns {Promise<{ status: 'ok' | 'blocked' | 'missing', allowed: boolean, reason: string }>}
+ */
+export async function confirmOrBlockPathSave(targetPath, expect, deps = {}) {
+  const status = await checkPathBeforeSave(targetPath, expect, deps);
+  if (status === 'ok') {
+    return { status: 'ok', allowed: true, reason: '' };
+  }
+
+  if (status === 'blocked') {
+    const reason = expect === 'file'
+      ? 'プログラムにはファイルを指定してください'
+      : 'パスにはフォルダを指定してください';
+    const showAlertFn = deps.showAlert ||
+      (uiManager && typeof uiManager.showAlert === 'function' ? uiManager.showAlert.bind(uiManager) : null);
+    if (typeof showAlertFn === 'function') {
+      await showAlertFn(reason);
+    }
+    return { status: 'blocked', allowed: false, reason };
+  }
+
+  const showConfirmFn = deps.showConfirm ||
+    (uiManager && typeof uiManager.showConfirm === 'function' ? uiManager.showConfirm.bind(uiManager) : null);
+  const confirmed = typeof showConfirmFn === 'function'
+    ? await showConfirmFn('指定されたパスは存在しません。このまま保存しますか？', {
+        confirmLabel: '保存する',
+        confirmClassName: 'dialog-btn primary'
+      })
+    : true;
+
+  return { status: 'missing', allowed: Boolean(confirmed), reason: '' };
+}
+
+/**
+ * スマートフォルダ保存時に全パス条件（type === 'path'）を一括検証し、
+ * フォルダとして存在しないパス（未存在またはファイル）がある場合は 1 回の確認ダイアログで尋ねる。
+ * ブロックは行わず、「保存する」が選ばれた場合のみ true を返す。
+ *
+ * @param {Array<{ type: string, value: string }>} rules - 保存対象の条件配列
+ * @param {{ getPathType?: (path: string) => Promise<string>, showConfirm?: Function }} [deps={}]
+ * @returns {Promise<boolean>} 保存を続行してよければ true
+ */
+export async function confirmSmartFolderPathConditions(rules, deps = {}) {
+  if (!Array.isArray(rules) || rules.length === 0) {
+    return true;
+  }
+
+  const getPathTypeFn = deps.getPathType ||
+    (typeof window !== 'undefined' && window.veloceAPI ? window.veloceAPI.getPathType : null);
+  if (typeof getPathTypeFn !== 'function') {
+    return true;
+  }
+
+  const checkedPaths = new Set();
+  const invalidEntries = [];
+
+  for (let i = 0; i < rules.length; i++) {
+    const rule = rules[i];
+    if (!rule || rule.type !== 'path') continue;
+    const pathVal = typeof rule.value === 'string' ? rule.value.trim() : '';
+    if (!pathVal || checkedPaths.has(pathVal)) continue;
+    checkedPaths.add(pathVal);
+
+    let actualType = 'missing';
+    try {
+      actualType = await getPathTypeFn(pathVal);
+    } catch (err) {
+      console.error('Failed to check smart folder path condition:', err);
+      actualType = 'missing';
+    }
+
+    if (actualType !== 'directory') {
+      invalidEntries.push({ path: pathVal, type: actualType });
+    }
+  }
+
+  if (invalidEntries.length === 0) {
+    return true;
+  }
+
+  const lines = invalidEntries.map((entry) => (
+    entry.type === 'file'
+      ? `・${entry.path}（フォルダではなくファイルです）`
+      : `・${entry.path}（存在しません）`
+  ));
+  const message = `次のパス条件はフォルダとして存在しません。このまま保存しますか？\n\n${lines.join('\n')}`;
+
+  const showConfirmFn = deps.showConfirm ||
+    (uiManager && typeof uiManager.showConfirm === 'function' ? uiManager.showConfirm.bind(uiManager) : null);
+  if (typeof showConfirmFn !== 'function') {
+    return true;
+  }
+
+  const confirmed = await showConfirmFn(message, {
+    confirmLabel: '保存する',
+    confirmClassName: 'dialog-btn primary'
+  });
+  return Boolean(confirmed);
+}
+
+/**
  * スマートフォルダ条件行のUI（演算子プルダウンおよび入力欄）を条件種別に応じて更新する。
  *
  * @param {HTMLElement} row - 条件行要素 (.sf-condition-row)
@@ -327,6 +471,11 @@ export function showEditSmartFolderModal(sf, isNew = false, options = {}) {
         rules.push({ type, operator, value });
       }
 
+      if (typeof window !== 'undefined' && window.veloceAPI && typeof window.veloceAPI.getPathType === 'function') {
+        const proceed = await confirmSmartFolderPathConditions(rules);
+        if (!proceed) return;
+      }
+
       const data = getIconData();
       sf.icon = data.icon;
       sf.color = data.color;
@@ -397,6 +546,7 @@ export function showEditFavoriteModal(fav, options = {}) {
 
   const saveBtn = document.getElementById('fav-save-btn');
   const cancelBtn = document.getElementById('fav-cancel-btn');
+  const browseBtn = document.getElementById('fav-browse-btn');
 
   const newSaveBtn = saveBtn.cloneNode(true);
   saveBtn.parentNode.replaceChild(newSaveBtn, saveBtn);
@@ -406,6 +556,27 @@ export function showEditFavoriteModal(fav, options = {}) {
   cancelBtn.parentNode.replaceChild(newCancelBtn, cancelBtn);
   newCancelBtn.style.display = '';
 
+  if (browseBtn) {
+    const newBrowseBtn = browseBtn.cloneNode(true);
+    browseBtn.parentNode.replaceChild(newBrowseBtn, browseBtn);
+    newBrowseBtn.addEventListener('click', async () => {
+      if (window.veloceAPI && typeof window.veloceAPI.openFolderDialog === 'function') {
+        try {
+          const picked = await window.veloceAPI.openFolderDialog();
+          if (picked) {
+            const pathInput = document.getElementById('fav-path-input');
+            if (pathInput) pathInput.value = picked;
+          }
+        } catch (err) {
+          console.error('Failed to open folder dialog:', err);
+          if (uiManager && typeof uiManager.showToast === 'function') {
+            uiManager.showToast('フォルダ選択ダイアログを開けませんでした。', 3000, 'fav-dialog', 'error');
+          }
+        }
+      }
+    });
+  }
+
   newCancelBtn.addEventListener('click', (e) => {
     e.preventDefault();
     if (modal) {
@@ -414,12 +585,12 @@ export function showEditFavoriteModal(fav, options = {}) {
     }
   });
 
-  newSaveBtn.addEventListener('click', () => {
+  const commitFavoriteSave = (nameVal, pathVal) => {
     const data = getFavData();
     fav.icon = data.icon;
     fav.color = data.color;
-    fav.name = document.getElementById('fav-name-input').value;
-    fav.path = document.getElementById('fav-path-input').value;
+    fav.name = nameVal;
+    fav.path = pathVal;
     setSetting('favorites', JSON.stringify(appState.favorites));
     if (renderFavorites) renderFavorites();
 
@@ -440,6 +611,31 @@ export function showEditFavoriteModal(fav, options = {}) {
       modal.classList.remove('show');
       modal.style.display = '';
     }
+  };
+
+  let isSavingFavorite = false;
+  newSaveBtn.addEventListener('click', async () => {
+    if (isSavingFavorite) return;
+    const nameVal = document.getElementById('fav-name-input').value;
+    const pathVal = document.getElementById('fav-path-input').value;
+    const trimmedPath = pathVal.trim();
+
+    const hasPathTypeApi = Boolean(
+      typeof window !== 'undefined' && window.veloceAPI && typeof window.veloceAPI.getPathType === 'function'
+    );
+    if (trimmedPath !== '' && hasPathTypeApi) {
+      isSavingFavorite = true;
+      try {
+        const result = await confirmOrBlockPathSave(trimmedPath, 'directory');
+        if (!result.allowed) {
+          return;
+        }
+      } finally {
+        isSavingFavorite = false;
+      }
+    }
+
+    commitFavoriteSave(nameVal, pathVal);
   });
 
   const nameInput = document.getElementById('fav-name-input');
@@ -1019,7 +1215,9 @@ function ensureSendToAppsModalBound(modal) {
   });
 
   // 追加／保存ボタン
-  document.getElementById('send-to-submit-btn')?.addEventListener('click', () => {
+  let isSubmittingSendTo = false;
+  document.getElementById('send-to-submit-btn')?.addEventListener('click', async () => {
+    if (isSubmittingSendTo) return;
     const nameInput = document.getElementById('send-to-name-input');
     const pathInput = document.getElementById('send-to-path-input');
     const argsInput = document.getElementById('send-to-args-input');
@@ -1041,6 +1239,23 @@ function ensureSendToAppsModalBound(modal) {
     if (!appPath) {
       setSendToFormError('プログラムのパスを入力してください。');
       return;
+    }
+
+    setSendToFormError('');
+
+    const hasPathTypeApi = Boolean(
+      typeof window !== 'undefined' && window.veloceAPI && typeof window.veloceAPI.getPathType === 'function'
+    );
+    if (hasPathTypeApi) {
+      isSubmittingSendTo = true;
+      try {
+        const result = await confirmOrBlockPathSave(appPath, 'file');
+        if (!result.allowed) {
+          return;
+        }
+      } finally {
+        isSubmittingSendTo = false;
+      }
     }
 
     if (_sendToEditingId) {
@@ -1109,6 +1324,11 @@ export function openSendToAppsModal() {
  * @returns {boolean} モーダルが閉じられた場合は true、開いているモーダルがなければ false
  */
 export function handleModalEscapeKey(e = null) {
+  // 確認ダイアログ（showAppDialog が動的生成する id なしオーバーレイ）が開いている間は
+  // ダイアログ自身の Escape ハンドラに委ね、背後のモーダルを閉じない
+  if (document.querySelector('.dialog-overlay.show:not([id])')) {
+    return false;
+  }
   const sendToModal = document.getElementById('send-to-apps-modal');
   if (sendToModal && sendToModal.classList.contains('show')) {
     if (e) e.preventDefault();

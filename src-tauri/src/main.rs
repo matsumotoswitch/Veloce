@@ -336,6 +336,33 @@ async fn path_exists(path: String) -> bool {
     .unwrap_or(false)
 }
 
+/// 指定されたパスの種別を判定する同期内部実装。
+/// 実在するファイルなら `"file"`、実在するフォルダなら `"directory"`、
+/// 空文字・空白のみ・存在しないパスは `"missing"` を返す。
+fn get_path_type_inner(path: &str) -> &'static str {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return "missing";
+    }
+    let path_obj = std::path::Path::new(trimmed);
+    if path_obj.is_file() {
+        "file"
+    } else if path_obj.is_dir() {
+        "directory"
+    } else {
+        "missing"
+    }
+}
+
+/// 指定されたパスの種別を `"file"` / `"directory"` / `"missing"` で返す。
+/// 空文字または空白のみの場合は `"missing"` を返す。
+#[tauri::command]
+async fn get_path_type(path: String) -> String {
+    tokio::task::spawn_blocking(move || get_path_type_inner(&path).to_string())
+        .await
+        .unwrap_or_else(|_| "missing".to_string())
+}
+
 /// 指定ディレクトリ直下のサブフォルダ一覧を取得する同期実装。
 /// std::fs::read_dir と DirEntry::file_type() を使用してディレクトリのみを抽出し、
 /// 各サブフォルダに子ディレクトリが存在するか（has_children）も同時に判定する。
@@ -4906,6 +4933,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_drives,
             path_exists,
+            get_path_type,
             get_subfolders,
             load_directory,
             set_view_params,
@@ -11211,5 +11239,21 @@ mod viewer_tests {
             &[],
         );
         assert!(dir_err.is_err(), "ディレクトリパスでは Err が返ること");
+    }
+
+    #[test]
+    fn test_get_path_type_file_directory_missing_and_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file_path = tmp.path().join("sample.exe");
+        std::fs::write(&file_path, b"dummy").unwrap();
+        let sub_dir = tmp.path().join("subdir");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let missing_path = tmp.path().join("does_not_exist");
+
+        assert_eq!(get_path_type_inner(&file_path.to_string_lossy()), "file");
+        assert_eq!(get_path_type_inner(&sub_dir.to_string_lossy()), "directory");
+        assert_eq!(get_path_type_inner(&missing_path.to_string_lossy()), "missing");
+        assert_eq!(get_path_type_inner(""), "missing");
+        assert_eq!(get_path_type_inner("   "), "missing");
     }
 }

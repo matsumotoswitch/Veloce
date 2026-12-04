@@ -1096,17 +1096,40 @@ class UIManager {
 
   /**
    * カスタム確認ダイアログを表示します。
-   * @param {string} message 
+   * @param {string} message
+   * @param {{ confirmLabel?: string, confirmClassName?: string, cancelLabel?: string }} [options={}]
    * @returns {Promise<boolean>}
    */
-  showConfirm(message) {
+  showConfirm(message, options = {}) {
+    const confirmLabel = options && options.confirmLabel ? options.confirmLabel : '削除';
+    const confirmClassName = options && options.confirmClassName ? options.confirmClassName : 'dialog-btn danger';
+    const cancelLabel = options && options.cancelLabel ? options.cancelLabel : 'キャンセル';
     return showAppDialog({
       message,
       buttons: [
-        { label: '削除', className: 'dialog-btn danger', value: true },
-        { label: 'キャンセル', className: 'dialog-btn cancel', value: false }
+        { label: confirmLabel, className: confirmClassName, value: true },
+        { label: cancelLabel, className: 'dialog-btn cancel', value: false }
       ],
       escapeValue: false,
+      focusIndex: 0
+    });
+  }
+
+  /**
+   * カスタム通知・エラーダイアログを表示します。
+   * @param {string} message
+   * @param {{ buttonLabel?: string, buttonClassName?: string }} [options={}]
+   * @returns {Promise<void>}
+   */
+  showAlert(message, options = {}) {
+    const buttonLabel = options && options.buttonLabel ? options.buttonLabel : 'OK';
+    const buttonClassName = options && options.buttonClassName ? options.buttonClassName : 'dialog-btn primary';
+    return showAppDialog({
+      message,
+      buttons: [
+        { label: buttonLabel, className: buttonClassName, value: undefined }
+      ],
+      escapeValue: undefined,
       focusIndex: 0
     });
   }
