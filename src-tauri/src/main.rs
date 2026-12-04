@@ -3825,6 +3825,57 @@ async fn open_in_explorer(path: String) -> Result<(), String> {
     .map_err(|e| e.to_string())?
 }
 
+/// 外部アプリケーションをシェルを介さず直接起動する内部実装。
+/// `program` が空・未存在・ディレクトリの場合は起動せずエラーを返す。
+/// Windows 環境では `CREATE_NO_WINDOW` フラグを付与してコンソールウィンドウの表示を抑止する。
+fn launch_app_with_files_inner(
+    program: &str,
+    args: &[String],
+    file_paths: &[String],
+) -> Result<(), String> {
+    let trimmed = program.trim();
+    if trimmed.is_empty() {
+        return Err("プログラムのパスが指定されていません".to_string());
+    }
+
+    let program_path = std::path::Path::new(trimmed);
+    if !program_path.exists() {
+        return Err(format!("プログラムが見つかりません: {}", trimmed));
+    }
+    if program_path.is_dir() {
+        return Err(format!("指定されたパスはフォルダです: {}", trimmed));
+    }
+
+    let mut cmd = std::process::Command::new(program_path);
+    cmd.args(args).args(file_paths);
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("外部アプリの起動に失敗しました: {}", e))
+}
+
+/// 登録済みの外部アプリケーションに追加引数および選択ファイルパスを渡して起動する。
+/// シェル（cmd 等）は介さず、プログラムと引数を分離して渡す。
+#[tauri::command]
+async fn launch_app_with_files(
+    program: String,
+    args: Vec<String>,
+    file_paths: Vec<String>,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        launch_app_with_files_inner(&program, &args, &file_paths)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 
 
 #[tauri::command]
@@ -4908,6 +4959,7 @@ fn main() {
             restart_app,
             smart_folder::get_smart_folder_counts,
             open_in_explorer,
+            launch_app_with_files,
             check_conflicts,
             clear_metadata_cache,
             get_files_by_indices,
@@ -11134,5 +11186,30 @@ mod viewer_tests {
 
         // 2回目のリセットも冪等に成功すること
         assert!(perform_reset_data_folder(&default_dir).is_ok());
+    }
+
+    #[test]
+    fn test_launch_app_with_files_rejects_empty_and_missing_program() {
+        // 空パスおよび空白のみは Err
+        assert!(launch_app_with_files_inner("", &[], &[]).is_err());
+        assert!(launch_app_with_files_inner("   ", &[], &[]).is_err());
+
+        // 存在しない実行ファイルパスは Err
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("definitely_missing_app.exe");
+        let err = launch_app_with_files_inner(
+            &missing.to_string_lossy(),
+            &["--flag".to_string()],
+            &["C:\\dummy\\image.png".to_string()],
+        );
+        assert!(err.is_err(), "存在しないプログラムパスでは Err が返ること");
+
+        // ディレクトリパスは Err
+        let dir_err = launch_app_with_files_inner(
+            &tmp.path().to_string_lossy(),
+            &[],
+            &[],
+        );
+        assert!(dir_err.is_err(), "ディレクトリパスでは Err が返ること");
     }
 }

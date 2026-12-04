@@ -609,6 +609,15 @@ window.veloceAPI = {
    */
   openInExplorer: (path) => invoke('open_in_explorer', { path }),
   /**
+   * 登録された外部アプリケーションへ追加引数およびファイルパス一覧を渡して起動します。
+   * @param {string} program - 実行ファイルの絶対パス
+   * @param {string[]} args - 追加引数の配列
+   * @param {string[]} filePaths - 渡すファイルパスの配列
+   * @returns {Promise<void>}
+   */
+  launchAppWithFiles: (program, args, filePaths) =>
+    invoke('launch_app_with_files', { program, args, filePaths }),
+  /**
    * メタデータキャッシュをクリア
    */
   clearMetadataCache: (filePaths) => invoke('clear_metadata_cache', { filePaths }),
@@ -619,6 +628,20 @@ window.veloceAPI = {
   openFolderDialog: async () => {
     if (window.__TAURI__ && window.__TAURI__.dialog) {
       const selected = await window.__TAURI__.dialog.open({ directory: true, multiple: false });
+      return selected ? String(selected) : null;
+    }
+    return null;
+  },
+  /**
+   * 実行ファイル選択ダイアログ（.exe フィルタ付き）を開きます。
+   * @returns {Promise<string|null>} 選択された実行ファイルパス（キャンセル時は null）
+   */
+  openExecutableDialog: async () => {
+    if (window.__TAURI__ && window.__TAURI__.dialog) {
+      const selected = await window.__TAURI__.dialog.open({
+        multiple: false,
+        filters: [{ name: '実行ファイル', extensions: ['exe'] }]
+      });
       return selected ? String(selected) : null;
     }
     return null;

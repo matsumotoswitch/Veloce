@@ -30,7 +30,9 @@ import {
   ContextMenuManager,
   showMenuWithAnimation,
   createMenuItem,
-  createMenuSeparator
+  createMenuSeparator,
+  createSendToSubmenuElement,
+  populateSendToSubmenu
 } from './renderer-context-menu.js';
 import {
   parseLicenseMarkdown,
@@ -51,6 +53,7 @@ import {
   showEditSmartFolderModal,
   showEditFavoriteModal,
   openCacheSettingsModal,
+  openSendToAppsModal,
   initModalHandlers,
   handleModalEscapeKey
 } from './renderer-dialogs.js';
@@ -106,7 +109,11 @@ import {
   performUndo,
   syncFolderRatingsOnRename,
   syncFolderRenameInRendererState,
-  syncFolderDeleteInRendererState
+  syncFolderDeleteInRendererState,
+  SEND_TO_APPS_SETTING_KEY,
+  parseSendToApps,
+  getSelectedFilePathsForSendTo,
+  executeSendToApp
 } from './renderer-file-ops.js';
 import {
   initFolderTree,
@@ -928,6 +935,10 @@ const menuRebuildFolderCache = createMenuItem('フォルダ全体のキャッシ
   }
 });
 const menuDeleteFile = createMenuItem('ファイルを削除', UIManager.ICONS.FILE_X, deleteSelectedFiles, true, 'Delete');
+const menuSendTo = createSendToSubmenuElement({
+  iconSvg: UIManager.ICONS.SEND,
+  chevronSvg: UIManager.ICONS.CHEVRON_RIGHT
+});
 
 /**
  * ソート条件を変更し、UIインジケーター・現在のフォルダ・アクティブタブ・グローバル設定へ同期して再描画をスケジュールします。
@@ -1336,6 +1347,27 @@ contextMenuManager.register('thumbnail-item', [
   { id: 'rename-file', element: menuRenameFile, visible: (ctx) => ctx.selectionSize === 1 },
   { id: 'diff-files', element: menuDiffFiles, visible: (ctx) => ctx.selectionSize === 2 },
   { id: 'delete-file', element: menuDeleteFile },
+  {
+    id: 'send-to',
+    element: menuSendTo,
+    enabled: (ctx) => Boolean(ctx && ctx.hasSelectedFiles),
+    beforeShow: (el, ctx) => {
+      const apps = parseSendToApps(getSetting(SEND_TO_APPS_SETTING_KEY, '[]'));
+      populateSendToSubmenu(el, {
+        apps,
+        settingsIconSvg: UIManager.ICONS.SETTINGS,
+        onSelectApp: async (app) => {
+          const filePaths = (ctx && Array.isArray(ctx.selectedFilePaths))
+            ? ctx.selectedFilePaths
+            : await getSelectedFilePathsForSendTo(appState.selection);
+          await executeSendToApp(app, filePaths);
+        },
+        onOpenSettings: () => {
+          openSendToAppsModal();
+        }
+      });
+    }
+  },
   { type: 'separator' },
   { id: 'rebuild-cache', element: menuRebuildCache }
 ]);
@@ -1451,7 +1483,9 @@ function handleItemDblClick(e, isGrid) {
 }
 
 
-function handleItemContextMenu(e, isGrid) {
+let itemContextMenuSeq = 0;
+
+async function handleItemContextMenu(e, isGrid) {
   appState.activeCenterPane = isGrid ? 'grid' : 'table';
   e.preventDefault();
   e.stopPropagation();
@@ -1471,8 +1505,14 @@ function handleItemContextMenu(e, isGrid) {
 
   if (!appState.selection.has(index)) selectImage(index);
 
+  const reqId = ++itemContextMenuSeq;
+  const selectedFilePaths = await getSelectedFilePathsForSendTo(appState.selection);
+  if (reqId !== itemContextMenuSeq) return;
+
   contextMenuManager.show('thumbnail-item', {
     selectionSize: appState.selection.size,
+    selectedFilePaths,
+    hasSelectedFiles: selectedFilePaths.length > 0,
     isGrid
   }, e.clientX, e.clientY);
 }

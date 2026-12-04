@@ -13,7 +13,8 @@
 
 import { appState, SmartFolderStore } from './renderer-state.js';
 import { createFavoriteEditorUI, uiManager } from './renderer-ui.js';
-import { setSetting } from '../common/settings-store.js';
+import { getSetting, setSetting } from '../common/settings-store.js';
+import { parseSendToApps, SEND_TO_APPS_SETTING_KEY } from './renderer-file-ops.js';
 
 let sfModalDelegated = false;
 
@@ -495,6 +496,10 @@ export function initModalHandlers() {
     closeCacheSettingsModal();
   });
 
+  document.getElementById('send-to-modal-close-btn')?.addEventListener('click', () => {
+    closeSendToAppsModal();
+  });
+
   // オーバーレイ背景クリック時の安全な閉じる処理
   window.addEventListener('click', (e) => {
     const diffModal = document.getElementById('diff-modal');
@@ -512,6 +517,10 @@ export function initModalHandlers() {
     const cacheModal = document.getElementById('cache-settings-modal');
     if (cacheModal && e.target === cacheModal) {
       closeCacheSettingsModal();
+    }
+    const sendToModal = document.getElementById('send-to-apps-modal');
+    if (sendToModal && e.target === sendToModal) {
+      closeSendToAppsModal();
     }
   });
 }
@@ -794,6 +803,305 @@ export async function openCacheSettingsModal(callbacks = {}) {
   await refreshCacheSettingsInfo();
 }
 
+let _sendToBoundModal = null;
+let _sendToApps = [];
+let _sendToEditingId = null;
+
+/**
+ * 送るアプリ用のユニークな識別子を生成する。
+ * @returns {string}
+ */
+function generateSendToAppId() {
+  return `sendto_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+/**
+ * 送るアプリ登録ダイアログのエラーメッセージ表示を更新する。
+ * @param {string} message - 表示するエラー文字列（空文字で非表示）
+ */
+function setSendToFormError(message) {
+  const errorEl = document.getElementById('send-to-form-error');
+  if (!errorEl) return;
+  if (message) {
+    errorEl.textContent = message;
+    errorEl.classList.remove('is-hidden');
+  } else {
+    errorEl.textContent = '';
+    errorEl.classList.add('is-hidden');
+  }
+}
+
+/**
+ * 送るアプリ登録ダイアログの編集フォームを新規追加状態または選択アプリ状態に同期する。
+ * @param {Object|null} app - 編集対象アプリ（新規追加モードの場合は null）
+ */
+function populateSendToForm(app) {
+  const headingEl = document.getElementById('send-to-form-heading');
+  const nameInput = document.getElementById('send-to-name-input');
+  const pathInput = document.getElementById('send-to-path-input');
+  const argsInput = document.getElementById('send-to-args-input');
+  const batchRadio = document.getElementById('send-to-mode-batch');
+  const eachRadio = document.getElementById('send-to-mode-each');
+  const submitBtn = document.getElementById('send-to-submit-btn');
+
+  if (app) {
+    _sendToEditingId = app.id;
+    if (headingEl) headingEl.textContent = 'アプリを編集';
+    if (nameInput) nameInput.value = app.name || '';
+    if (pathInput) pathInput.value = app.path || '';
+    if (argsInput) argsInput.value = app.args || '';
+    if (batchRadio) batchRadio.checked = app.multiMode !== 'each';
+    if (eachRadio) eachRadio.checked = app.multiMode === 'each';
+    if (submitBtn) submitBtn.textContent = '保存';
+  } else {
+    _sendToEditingId = null;
+    if (headingEl) headingEl.textContent = '新規アプリを追加';
+    if (nameInput) nameInput.value = '';
+    if (pathInput) pathInput.value = '';
+    if (argsInput) argsInput.value = '';
+    if (batchRadio) batchRadio.checked = true;
+    if (eachRadio) eachRadio.checked = false;
+    if (submitBtn) submitBtn.textContent = '追加';
+  }
+
+  setSendToFormError('');
+}
+
+/**
+ * 登録済み送るアプリ一覧を設定ストアへ即時永続化する。
+ */
+function persistSendToApps() {
+  setSetting(SEND_TO_APPS_SETTING_KEY, JSON.stringify(_sendToApps));
+}
+
+/**
+ * 登録済み送るアプリ一覧をダイアログ内のリスト領域へ描画する。
+ * XSS 防止のためアプリ名・パスはすべて textContent で描画する。
+ */
+function renderSendToAppsList() {
+  const listEl = document.getElementById('send-to-apps-list');
+  if (!listEl) return;
+
+  if (_sendToApps.length === 0) {
+    const emptyEl = document.createElement('div');
+    emptyEl.className = 'send-to-empty';
+    emptyEl.textContent = '登録されたアプリはありません';
+    listEl.replaceChildren(emptyEl);
+    return;
+  }
+
+  const fragment = document.createDocumentFragment();
+  for (let i = 0; i < _sendToApps.length; i++) {
+    const app = _sendToApps[i];
+    const row = document.createElement('div');
+    row.className = 'send-to-app-row';
+    if (app.id === _sendToEditingId) {
+      row.classList.add('active');
+    }
+    row.dataset.appId = app.id;
+
+    const info = document.createElement('div');
+    info.className = 'send-to-app-info';
+
+    const nameEl = document.createElement('div');
+    nameEl.className = 'send-to-app-name';
+    nameEl.textContent = app.name;
+
+    const pathEl = document.createElement('div');
+    pathEl.className = 'send-to-app-path';
+    pathEl.textContent = app.path;
+
+    info.appendChild(nameEl);
+    info.appendChild(pathEl);
+
+    const actions = document.createElement('div');
+    actions.className = 'send-to-app-actions';
+
+    const deleteBtn = document.createElement('button');
+    deleteBtn.type = 'button';
+    deleteBtn.className = 'dialog-btn danger send-to-delete-btn';
+    deleteBtn.textContent = '削除';
+    deleteBtn.dataset.deleteAppId = app.id;
+
+    actions.appendChild(deleteBtn);
+    row.appendChild(info);
+    row.appendChild(actions);
+    fragment.appendChild(row);
+  }
+
+  listEl.replaceChildren(fragment);
+}
+
+/**
+ * 送るアプリ登録ダイアログを閉じ、フォームと編集状態をリセットする。
+ */
+export function closeSendToAppsModal() {
+  const modal = document.getElementById('send-to-apps-modal');
+  if (modal) {
+    modal.classList.remove('show');
+    modal.style.display = '';
+  }
+  populateSendToForm(null);
+}
+
+/**
+ * 送るアプリ登録ダイアログ内のイベントハンドラを DOM 要素単位で1度だけ初期化する。
+ * @param {HTMLElement} modal
+ */
+function ensureSendToAppsModalBound(modal) {
+  if (_sendToBoundModal === modal) return;
+  _sendToBoundModal = modal;
+
+  document.getElementById('send-to-modal-close-btn')?.addEventListener('click', () => {
+    closeSendToAppsModal();
+  });
+
+  document.getElementById('send-to-new-btn')?.addEventListener('click', () => {
+    populateSendToForm(null);
+    renderSendToAppsList();
+    document.getElementById('send-to-name-input')?.focus();
+  });
+
+  // 一覧のイベント委譲（行選択で編集、削除ボタンで即時削除）
+  document.getElementById('send-to-apps-list')?.addEventListener('click', (e) => {
+    const deleteBtn = e.target.closest('.send-to-delete-btn');
+    if (deleteBtn) {
+      e.stopPropagation();
+      const targetId = deleteBtn.dataset.deleteAppId;
+      _sendToApps = _sendToApps.filter((a) => a.id !== targetId);
+      if (_sendToEditingId === targetId) {
+        populateSendToForm(null);
+      }
+      persistSendToApps();
+      renderSendToAppsList();
+      return;
+    }
+
+    const row = e.target.closest('.send-to-app-row');
+    if (row) {
+      const targetId = row.dataset.appId;
+      const app = _sendToApps.find((a) => a.id === targetId);
+      if (app) {
+        populateSendToForm(app);
+        renderSendToAppsList();
+      }
+    }
+  });
+
+  // 実行ファイル選択ボタン（.exe フィルタ）
+  document.getElementById('send-to-browse-btn')?.addEventListener('click', async () => {
+    try {
+      let picked = null;
+      if (window.veloceAPI && typeof window.veloceAPI.openExecutableDialog === 'function') {
+        picked = await window.veloceAPI.openExecutableDialog();
+      } else if (window.__TAURI__ && window.__TAURI__.dialog && typeof window.__TAURI__.dialog.open === 'function') {
+        const res = await window.__TAURI__.dialog.open({
+          multiple: false,
+          filters: [{ name: '実行ファイル', extensions: ['exe'] }]
+        });
+        picked = res ? String(res) : null;
+      }
+
+      if (picked) {
+        const pathInput = document.getElementById('send-to-path-input');
+        const nameInput = document.getElementById('send-to-name-input');
+        if (pathInput) pathInput.value = picked;
+        if (nameInput && nameInput.value.trim() === '') {
+          const base = picked.split(/[/\\]/).pop() || '';
+          nameInput.value = base.replace(/\.exe$/i, '');
+        }
+        setSendToFormError('');
+      }
+    } catch (err) {
+      console.error('Failed to open executable dialog:', err);
+      uiManager.showToast('ファイル選択ダイアログを開けませんでした。', 3000, 'send-to-dialog', 'error');
+    }
+  });
+
+  // 追加／保存ボタン
+  document.getElementById('send-to-submit-btn')?.addEventListener('click', () => {
+    const nameInput = document.getElementById('send-to-name-input');
+    const pathInput = document.getElementById('send-to-path-input');
+    const argsInput = document.getElementById('send-to-args-input');
+    const eachRadio = document.getElementById('send-to-mode-each');
+
+    const name = nameInput ? nameInput.value.trim() : '';
+    const appPath = pathInput ? pathInput.value.trim() : '';
+    const args = argsInput ? argsInput.value : '';
+    const multiMode = eachRadio && eachRadio.checked ? 'each' : 'batch';
+
+    if (!name && !appPath) {
+      setSendToFormError('名前とプログラムのパスを入力してください。');
+      return;
+    }
+    if (!name) {
+      setSendToFormError('名前を入力してください。');
+      return;
+    }
+    if (!appPath) {
+      setSendToFormError('プログラムのパスを入力してください。');
+      return;
+    }
+
+    if (_sendToEditingId) {
+      const idx = _sendToApps.findIndex((a) => a.id === _sendToEditingId);
+      if (idx >= 0) {
+        _sendToApps[idx] = {
+          id: _sendToEditingId,
+          name,
+          path: appPath,
+          args,
+          multiMode
+        };
+      } else {
+        _sendToApps.push({
+          id: generateSendToAppId(),
+          name,
+          path: appPath,
+          args,
+          multiMode
+        });
+      }
+    } else {
+      _sendToApps.push({
+        id: generateSendToAppId(),
+        name,
+        path: appPath,
+        args,
+        multiMode
+      });
+    }
+
+    persistSendToApps();
+    populateSendToForm(null);
+    renderSendToAppsList();
+  });
+
+  // キャンセルボタン（編集中は新規モードへ戻し、新規時はダイアログを閉じる）
+  document.getElementById('send-to-cancel-btn')?.addEventListener('click', () => {
+    if (_sendToEditingId) {
+      populateSendToForm(null);
+      renderSendToAppsList();
+    } else {
+      closeSendToAppsModal();
+    }
+  });
+}
+
+/**
+ * 「送るアプリの登録」独立ダイアログを開き、設定ストアから登録一覧を読み込んで表示する。
+ */
+export function openSendToAppsModal() {
+  const modal = document.getElementById('send-to-apps-modal');
+  if (!modal) return;
+
+  _sendToApps = parseSendToApps(getSetting(SEND_TO_APPS_SETTING_KEY, '[]'));
+  ensureSendToAppsModalBound(modal);
+  populateSendToForm(null);
+  renderSendToAppsList();
+  modal.classList.add('show');
+}
+
 /**
  * Escapeキー押下時に開いている各種モーダルを安全に閉じる。
  *
@@ -801,6 +1109,12 @@ export async function openCacheSettingsModal(callbacks = {}) {
  * @returns {boolean} モーダルが閉じられた場合は true、開いているモーダルがなければ false
  */
 export function handleModalEscapeKey(e = null) {
+  const sendToModal = document.getElementById('send-to-apps-modal');
+  if (sendToModal && sendToModal.classList.contains('show')) {
+    if (e) e.preventDefault();
+    closeSendToAppsModal();
+    return true;
+  }
   const cacheModal = document.getElementById('cache-settings-modal');
   if (cacheModal && cacheModal.classList.contains('show')) {
     if (e) e.preventDefault();

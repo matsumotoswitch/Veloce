@@ -670,16 +670,57 @@ body.show-thumbnail-names .thumbnail-label {
 .submenu {
   display: none;
   position: absolute;
-  top: -7px;
-  left: calc(100% + 2px);
-  min-width: 150px;
+  top: -5px;
+  left: calc(100% - 2px);
+  min-width: 170px;
+  max-width: 320px;
   z-index: 10002;
   padding: 4px 0;
+}
+
+.submenu.submenu-left {
+  left: auto;
+  right: calc(100% - 2px);
 }
 
 .context-menu-item:hover>.submenu {
   display: block;
   animation: menuFadeIn 0.15s var(--transition-smooth) forwards;
+}
+
+.context-menu-item.disabled:hover>.submenu {
+  display: none;
+}
+
+/* サブメニュー項目はショートカット列・展開矢印列を持たないため2要素フレックスで構成する */
+.send-to-submenu {
+  width: max-content;
+  min-width: 200px;
+  max-width: 320px;
+}
+
+.send-to-submenu .context-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.send-to-submenu .menu-icon,
+.send-to-submenu .menu-icon-placeholder {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.send-to-submenu .menu-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* tab-list-item 固有の調整 */

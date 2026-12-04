@@ -96,6 +96,150 @@ export function createMenuSeparator() {
 }
 
 /**
+ * 「送る」サブメニューを持つ親メニュー項目 DOM 要素を生成する。
+ * 右端付近での見切れを防ぐため、ホバー時に表示方向（右展開／左展開）を自動判定する。
+ *
+ * @param {{ iconSvg?: string, chevronSvg?: string }} [options={}]
+ * @returns {HTMLDivElement} 親メニュー項目要素
+ */
+export function createSendToSubmenuElement({ iconSvg = '', chevronSvg = '' } = {}) {
+  const item = document.createElement('div');
+  item.className = 'context-menu-item has-submenu';
+  item.dataset.menuId = 'send-to';
+
+  const iconWrapper = document.createElement('div');
+  if (iconSvg) {
+    iconWrapper.className = 'menu-icon';
+    iconWrapper.innerHTML = iconSvg;
+  } else {
+    iconWrapper.className = 'menu-icon-placeholder';
+  }
+
+  const labelSpan = document.createElement('span');
+  labelSpan.className = 'menu-label';
+  labelSpan.textContent = '送る';
+
+  const shortcutSpan = document.createElement('span');
+  shortcutSpan.className = 'menu-shortcut';
+
+  const arrowSpan = document.createElement('span');
+  arrowSpan.className = 'menu-arrow';
+  if (chevronSvg) {
+    arrowSpan.innerHTML = chevronSvg;
+  }
+
+  const submenu = document.createElement('div');
+  submenu.className = 'submenu send-to-submenu';
+
+  item.appendChild(iconWrapper);
+  item.appendChild(labelSpan);
+  item.appendChild(shortcutSpan);
+  item.appendChild(arrowSpan);
+  item.appendChild(submenu);
+
+  item.addEventListener('click', (e) => {
+    e.stopPropagation();
+  });
+
+  item.addEventListener('mouseenter', () => {
+    if (item.classList.contains('disabled')) return;
+    const itemRect = item.getBoundingClientRect();
+    const estimatedWidth = submenu.offsetWidth || 220;
+    const flipLeft = itemRect.right + estimatedWidth > window.innerWidth;
+    submenu.classList.toggle('submenu-left', flipLeft);
+  });
+
+  return item;
+}
+
+/**
+ * 「送る」サブメニューの中身を登録アプリ一覧＋区切り線＋「アプリを登録・編集…」へ再構築する。
+ * 未登録時は「アプリを登録・編集…」のみを配置する。
+ * XSS 防止のためアプリ名はすべて textContent で設定する。
+ *
+ * @param {HTMLElement} menuItemEl - createSendToSubmenuElement で生成した親要素
+ * @param {{
+ *   apps?: Array<{ id: string, name: string, path: string, args: string, multiMode: 'batch' | 'each' }>,
+ *   onSelectApp?: (app: Object) => void,
+ *   onOpenSettings?: () => void,
+ *   settingsIconSvg?: string
+ * }} [options={}]
+ */
+export function populateSendToSubmenu(
+  menuItemEl,
+  { apps = [], onSelectApp = null, onOpenSettings = null, settingsIconSvg = '' } = {}
+) {
+  if (!menuItemEl) return;
+  const submenu = menuItemEl.querySelector('.send-to-submenu');
+  if (!submenu) return;
+
+  const fragment = document.createDocumentFragment();
+  const validApps = Array.isArray(apps) ? apps : [];
+
+  for (let i = 0; i < validApps.length; i++) {
+    const app = validApps[i];
+    const appItem = document.createElement('div');
+    appItem.className = 'context-menu-item send-to-app-item';
+    appItem.dataset.appId = app.id || '';
+
+    const iconPlaceholder = document.createElement('div');
+    iconPlaceholder.className = 'menu-icon-placeholder';
+
+    const labelSpan = document.createElement('span');
+    labelSpan.className = 'menu-label';
+    labelSpan.textContent = app.name;
+
+    appItem.appendChild(iconPlaceholder);
+    appItem.appendChild(labelSpan);
+
+    appItem.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const menu = appItem.closest('#context-menu') || document.getElementById('context-menu');
+      if (menu) menu.classList.remove('show');
+      if (typeof onSelectApp === 'function') {
+        onSelectApp(app);
+      }
+    });
+
+    fragment.appendChild(appItem);
+  }
+
+  if (validApps.length > 0) {
+    fragment.appendChild(createMenuSeparator());
+  }
+
+  const manageItem = document.createElement('div');
+  manageItem.className = 'context-menu-item send-to-manage-item';
+
+  const manageIcon = document.createElement('div');
+  if (settingsIconSvg) {
+    manageIcon.className = 'menu-icon';
+    manageIcon.innerHTML = settingsIconSvg;
+  } else {
+    manageIcon.className = 'menu-icon-placeholder';
+  }
+
+  const manageLabel = document.createElement('span');
+  manageLabel.className = 'menu-label';
+  manageLabel.textContent = 'アプリを登録・編集…';
+
+  manageItem.appendChild(manageIcon);
+  manageItem.appendChild(manageLabel);
+
+  manageItem.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const menu = manageItem.closest('#context-menu') || document.getElementById('context-menu');
+    if (menu) menu.classList.remove('show');
+    if (typeof onOpenSettings === 'function') {
+      onOpenSettings();
+    }
+  });
+
+  fragment.appendChild(manageItem);
+  submenu.replaceChildren(fragment);
+}
+
+/**
  * コンテキストメニュー項目の配列を正規化する
  * - visible(ctx) が false の項目を除外
  * - 先頭のセパレータを除外

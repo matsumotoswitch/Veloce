@@ -452,6 +452,173 @@ input:-webkit-autofill:focus {
   word-break: break-word;
 }
 
+/* --- 送るアプリの登録ダイアログ --- */
+.send-to-dialog-box {
+  width: 560px;
+  max-width: calc(100vw - 32px);
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+}
+
+.send-to-list-section {
+  margin-bottom: 16px;
+}
+
+.send-to-list-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.send-to-list-header .form-label {
+  margin-bottom: 0;
+}
+
+.send-to-apps-list {
+  --send-to-row-height: 48px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  background-color: var(--sunken-bg);
+  box-sizing: border-box;
+  /* 登録件数にかかわらず 2.2 アイテム分の固定高さを維持し、3 件目以降でスクロールバーを表示する */
+  height: calc(var(--send-to-row-height) * 2.2 + 10px);
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
+  padding: 4px;
+}
+
+.send-to-empty {
+  height: 100%;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 10px;
+  text-align: center;
+  font-size: var(--font-size-xs);
+  color: rgba(var(--text-rgb), 0.65);
+}
+
+.send-to-app-row {
+  height: var(--send-to-row-height);
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: var(--radius-xs);
+  cursor: pointer;
+  border: 1px solid transparent;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.send-to-app-row:hover {
+  background-color: var(--accent-hover-tint);
+}
+
+.send-to-app-row.active {
+  background-color: var(--accent-subtle);
+  border-color: var(--accent-color);
+}
+
+.send-to-app-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.send-to-app-name {
+  font-size: var(--font-size-sm);
+  color: var(--text-color);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.send-to-app-path {
+  font-size: var(--font-size-xs);
+  font-family: var(--font-family-mono);
+  color: rgba(var(--text-rgb), 0.72);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.send-to-app-actions {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+}
+
+.send-to-delete-btn {
+  padding: 2px 8px;
+  font-size: var(--font-size-xs);
+  height: 26px;
+}
+
+.send-to-form-section {
+  border-top: 1px solid var(--border-color);
+  padding-top: 12px;
+}
+
+.send-to-form-heading {
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  color: var(--text-color);
+  margin-bottom: 10px;
+}
+
+.send-to-path-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.send-to-path-row .dialog-input {
+  margin-bottom: 0;
+}
+
+.send-to-radio-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.send-to-radio-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 4px 0;
+  font-size: var(--font-size-sm);
+  color: var(--text-color);
+  cursor: pointer;
+  line-height: 1.4;
+}
+
+.send-to-radio-option input[type="radio"] {
+  margin-top: 2px;
+  accent-color: var(--accent-color);
+}
+
+.send-to-form-error {
+  margin: 8px 0 4px 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--danger-red);
+  background-color: rgba(var(--danger-rgb), 0.12);
+  color: var(--danger-red);
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+  word-break: break-word;
+}
+
 .is-hidden {
   display: none !important;
 }

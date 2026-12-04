@@ -645,3 +645,250 @@ export async function performUndo(callbacks = fileOpsCallbacks) {
     uiManager.showToast('元に戻す操作に失敗しました', 3000, 'undo', 'warning');
   }
 }
+
+/** 「送る」機能の登録アプリ一覧を保存する設定キー */
+export const SEND_TO_APPS_SETTING_KEY = 'sendToApps';
+
+/**
+ * 「送る」機能の登録アプリ設定文字列（JSON配列）をパース・正規化して返す。
+ * 壊れた JSON や非配列は空配列を返し、名前またはパスが空の不正要素は除外する。
+ * `multiMode` が 'each' 以外の値は既定の 'batch' に正規化する。
+ *
+ * @param {string|null|undefined} json - 設定ストアから取得した JSON 文字列
+ * @returns {Array<{ id: string, name: string, path: string, args: string, multiMode: 'batch' | 'each' }>}
+ */
+export function parseSendToApps(json) {
+  if (typeof json !== 'string' || json.trim() === '') {
+    return [];
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(json);
+  } catch (_e) {
+    return [];
+  }
+
+  if (!Array.isArray(parsed)) {
+    return [];
+  }
+
+  const normalized = [];
+  for (let i = 0; i < parsed.length; i++) {
+    const item = parsed[i];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+
+    const name = typeof item.name === 'string' ? item.name.trim() : '';
+    const appPath = typeof item.path === 'string' ? item.path.trim() : '';
+    if (!name || !appPath) continue;
+
+    const id = (typeof item.id === 'string' && item.id.trim())
+      ? item.id.trim()
+      : `send-to-${i}`;
+    const args = typeof item.args === 'string' ? item.args : '';
+    const multiMode = item.multiMode === 'each' ? 'each' : 'batch';
+
+    normalized.push({
+      id,
+      name,
+      path: appPath,
+      args,
+      multiMode
+    });
+  }
+
+  return normalized;
+}
+
+/**
+ * 「送る」機能の追加引数文字列をスペース区切りで分割して引数配列へ変換する。
+ * ダブルクォートで囲んだ区間は空白を含めて1つの引数として扱い、エスケープは解釈しない。
+ *
+ * @param {string|null|undefined} str - 追加引数文字列
+ * @returns {string[]} 分割済み引数配列
+ */
+export function splitSendToArgs(str) {
+  if (typeof str !== 'string' || str.trim() === '') {
+    return [];
+  }
+
+  const args = [];
+  let current = '';
+  let inQuotes = false;
+  let hasToken = false;
+
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+      hasToken = true;
+    } else if (!inQuotes && /\s/.test(ch)) {
+      if (hasToken) {
+        args.push(current);
+        current = '';
+        hasToken = false;
+      }
+    } else {
+      current += ch;
+      hasToken = true;
+    }
+  }
+
+  if (hasToken) {
+    args.push(current);
+  }
+
+  return args;
+}
+
+/**
+ * 登録アプリ設定と対象ファイルパス一覧から、外部プロセス起動計画の配列を生成する。
+ * - `batch`: 1回の起動で全ファイルをまとめて渡す（対象ファイルが空なら空配列）
+ * - `each`: ファイルごとに個別の起動計画を生成する
+ *
+ * @param {{ args?: string, multiMode?: 'batch' | 'each' }|null|undefined} app - 登録アプリ設定
+ * @param {string[]|null|undefined} filePaths - 対象ファイルパス配列
+ * @returns {Array<{ args: string[], files: string[] }>}
+ */
+export function buildSendToLaunchPlans(app, filePaths) {
+  if (!app || typeof app !== 'object' || !Array.isArray(filePaths)) {
+    return [];
+  }
+
+  const validFiles = [];
+  for (let i = 0; i < filePaths.length; i++) {
+    const p = filePaths[i];
+    if (typeof p === 'string' && p.trim().length > 0) {
+      validFiles.push(p);
+    }
+  }
+
+  if (validFiles.length === 0) {
+    return [];
+  }
+
+  const parsedArgs = splitSendToArgs(typeof app.args === 'string' ? app.args : '');
+  const mode = app.multiMode === 'each' ? 'each' : 'batch';
+
+  if (mode === 'each') {
+    return validFiles.map((filePath) => ({
+      args: parsedArgs.slice(),
+      files: [filePath]
+    }));
+  }
+
+  return [{
+    args: parsedArgs.slice(),
+    files: validFiles
+  }];
+}
+
+/**
+ * アイテムオブジェクトが「送る」対象のファイルであるかを判定する（フォルダ除外）。
+ *
+ * @param {Object|null|undefined} item - アイテム情報
+ * @returns {boolean} ファイルであれば true
+ */
+export function isFileEntryForSendTo(item) {
+  if (!item || typeof item !== 'object') return false;
+  if (typeof item.path !== 'string' || item.path.trim() === '') return false;
+  if (
+    item.isDirectory === true ||
+    item.is_dir === true ||
+    item.isFolder === true ||
+    item.is_folder === true ||
+    item.type === 'folder' ||
+    item.type === 'directory'
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * 選択インデックス集合から「送る」対象のファイルパスのみを収集する（フォルダ除外）。
+ *
+ * @param {Set<number>|number[]} selection - 選択中のインデックス集合
+ * @param {Object} [api] - IPC API オブジェクト（既定は window.veloceAPI）
+ * @returns {Promise<string[]>} 対象ファイルパスの配列
+ */
+export async function getSelectedFilePathsForSendTo(
+  selection,
+  api = (typeof window !== 'undefined' ? window.veloceAPI : null)
+) {
+  const indices = selection instanceof Set
+    ? Array.from(selection)
+    : (Array.isArray(selection) ? selection : []);
+
+  if (indices.length === 0 || !api) {
+    return [];
+  }
+
+  const filePaths = [];
+  if (typeof api.getFilesByIndices === 'function') {
+    const items = await api.getFilesByIndices(indices);
+    if (Array.isArray(items)) {
+      for (let i = 0; i < items.length; i++) {
+        if (isFileEntryForSendTo(items[i])) {
+          filePaths.push(items[i].path);
+        }
+      }
+    }
+  } else if (typeof api.getFileByIndex === 'function') {
+    for (let i = 0; i < indices.length; i++) {
+      const item = await api.getFileByIndex(indices[i]);
+      if (isFileEntryForSendTo(item)) {
+        filePaths.push(item.path);
+      }
+    }
+  }
+
+  return filePaths;
+}
+
+/**
+ * 登録アプリへ選択ファイルを送信（外部起動）する。
+ * 複数計画のうち一部が失敗しても残りの計画を続行し、失敗があればトーストで通知する。
+ *
+ * @param {{ id?: string, name: string, path: string, args?: string, multiMode?: 'batch' | 'each' }} app - 起動対象アプリ
+ * @param {string[]} filePaths - 送信するファイルパス一覧
+ * @param {{ launchAppWithFiles?: Function, showToast?: Function }} [deps={}] - テスト用依存差し替え
+ * @returns {Promise<{ total: number, succeeded: number, failed: number }>}
+ */
+export async function executeSendToApp(app, filePaths, deps = {}) {
+  const plans = buildSendToLaunchPlans(app, filePaths);
+  if (plans.length === 0) {
+    return { total: 0, succeeded: 0, failed: 0 };
+  }
+
+  const launchFn = deps.launchAppWithFiles ||
+    (typeof window !== 'undefined' && window.veloceAPI ? window.veloceAPI.launchAppWithFiles : null);
+  const toastFn = deps.showToast ||
+    (uiManager && typeof uiManager.showToast === 'function' ? uiManager.showToast.bind(uiManager) : null);
+
+  let succeeded = 0;
+  let failed = 0;
+
+  for (let i = 0; i < plans.length; i++) {
+    const plan = plans[i];
+    try {
+      if (typeof launchFn !== 'function') {
+        throw new Error('launchAppWithFiles API is unavailable');
+      }
+      await launchFn(app.path, plan.args, plan.files);
+      succeeded++;
+    } catch (_err) {
+      failed++;
+    }
+  }
+
+  if (failed > 0 && typeof toastFn === 'function') {
+    const appName = (app && typeof app.name === 'string' && app.name.trim()) ? app.name.trim() : 'アプリ';
+    const message = plans.length > 1
+      ? `${appName}を起動できませんでした（${failed}/${plans.length}件失敗）`
+      : `${appName}を起動できませんでした`;
+    toastFn(message, 4000, 'send-to-error', 'error');
+  }
+
+  return { total: plans.length, succeeded, failed };
+}
