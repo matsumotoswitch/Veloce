@@ -1573,13 +1573,16 @@ pub(crate) fn parse_tiff_ifd(exif_data: &[u8]) -> std::collections::HashMap<Stri
 pub(crate) fn decode_png_rgba8_with_zune(path: &str) -> Option<(usize, usize, Vec<u8>)> {
     let file_bytes = std::fs::read(path).ok()?;
     let options = zune_core::options::DecoderOptions::default().png_set_strip_to_8bit(true);
-    let mut decoder = zune_png::PngDecoder::new_with_options(&file_bytes, options);
+    let mut decoder = zune_png::PngDecoder::new_with_options(
+        std::io::Cursor::new(&file_bytes),
+        options,
+    );
     let raw_pixels = decoder.decode_raw().ok()?;
-    let (width, height) = decoder.get_dimensions()?;
+    let (width, height) = decoder.dimensions()?;
     let pixel_count = width.checked_mul(height)?;
     let expected_rgba_len = pixel_count.checked_mul(4)?;
 
-    match decoder.get_colorspace() {
+    match decoder.colorspace() {
         Some(zune_core::colorspace::ColorSpace::RGBA) => {
             if raw_pixels.len() == expected_rgba_len {
                 Some((width, height, raw_pixels))

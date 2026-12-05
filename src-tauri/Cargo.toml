@@ -42,9 +42,9 @@ mimalloc = "0.1.48"
 parking_lot = "0.12"
 smallvec = "1.13"
 compact_str = { version = "0.10", features = ["serde"] }
-zune-jpeg = "0.4"
-zune-core = "0.4"
-zune-png = "0.4"
+zune-jpeg = "0.5"
+zune-core = "0.5"
+zune-png = "0.5"
 
 fast_image_resize = "6"
 rayon = "1.10.0"

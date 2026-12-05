@@ -553,10 +553,10 @@ pub(crate) fn generate_image_thumbnail_sync(path_str: &str) -> Option<Vec<u8>> {
 
     if is_jpeg {
         if let Ok(file_bytes) = std::fs::read(path_str) {
-            let mut decoder = zune_jpeg::JpegDecoder::new(&file_bytes);
+            let mut decoder = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(&file_bytes));
             if let Ok(raw_pixels) = decoder.decode() {
                 if let Some((width, height)) = decoder.dimensions() {
-                    let colorspace = decoder.get_output_colorspace();
+                    let colorspace = decoder.output_colorspace();
                     use fast_image_resize as fr;
                     let (pixel_type, has_alpha) = match colorspace {
                         Some(zune_core::colorspace::ColorSpace::RGB) => (fr::PixelType::U8x3, false),
@@ -587,10 +587,13 @@ pub(crate) fn generate_image_thumbnail_sync(path_str: &str) -> Option<Vec<u8>> {
     if is_png {
         if let Ok(file_bytes) = std::fs::read(path_str) {
             let options = zune_core::options::DecoderOptions::default().png_set_strip_to_8bit(true);
-            let mut decoder = zune_png::PngDecoder::new_with_options(&file_bytes, options);
+            let mut decoder = zune_png::PngDecoder::new_with_options(
+                std::io::Cursor::new(&file_bytes),
+                options,
+            );
             if let Ok(raw_pixels) = decoder.decode_raw() {
-                if let Some((width, height)) = decoder.get_dimensions() {
-                    let colorspace = decoder.get_colorspace();
+                if let Some((width, height)) = decoder.dimensions() {
+                    let colorspace = decoder.colorspace();
                     use fast_image_resize as fr;
                     let color_info = match colorspace {
                         Some(zune_core::colorspace::ColorSpace::RGB) => Some((fr::PixelType::U8x3, false)),
