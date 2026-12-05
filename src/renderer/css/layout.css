@@ -268,7 +268,7 @@
 /* フォルダツリー・スマートフォルダのライト用選択・ホバースタイル */
 
 :root[data-theme="light"] #dir-tree .tree-item.selected {
-  background-color: rgba(var(--accent-rgb), 0.08) !important;
+  background-color: rgba(var(--accent-rgb), 0.25) !important;
   color: var(--text-color) !important;
 }
 
@@ -283,7 +283,7 @@
 }
 
 :root[data-theme="light"] .smart-folder-item.selected {
-  background-color: rgba(var(--accent-rgb), 0.08) !important;
+  background-color: rgba(var(--accent-rgb), 0.25) !important;
   color: var(--text-color) !important;
   box-shadow: inset 3px 0 0 var(--accent-color) !important;
   border-radius: 0 var(--radius-sm) var(--radius-sm) 0;

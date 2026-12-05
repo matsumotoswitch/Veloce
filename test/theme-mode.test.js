@@ -241,8 +241,23 @@ describe('Theme Architecture (Dual Theme: Dark & Light Mode Architecture)', () =
       expect(layoutContent).not.toContain(':root[data-theme="light"] #file-table tr.selected');
       expect(layoutContent).not.toContain(':root[data-theme="light"] #file-table tr.selected td:first-child');
       expect(layoutContent).toContain(':root[data-theme="light"] #file-table tr:hover:not(.selected)');
-      expect(layoutContent).toContain(':root[data-theme="light"] #dir-tree .tree-item.selected');
-      expect(layoutContent).toContain(':root[data-theme="light"] .smart-folder-item.selected');
+
+      const lightTreeSelMatch = layoutContent.match(/:root\[data-theme="light"\]\s+#dir-tree\s+\.tree-item\.selected\s*\{([^}]+)\}/);
+      expect(lightTreeSelMatch).not.toBeNull();
+      expect(lightTreeSelMatch[1]).toContain('background-color: rgba(var(--accent-rgb), 0.25) !important;');
+
+      const lightSmartSelMatch = layoutContent.match(/:root\[data-theme="light"\]\s+\.smart-folder-item\.selected\s*\{([^}]+)\}/);
+      expect(lightSmartSelMatch).not.toBeNull();
+      expect(lightSmartSelMatch[1]).toContain('background-color: rgba(var(--accent-rgb), 0.25) !important;');
+
+      const lightTreeHoverMatch = layoutContent.match(/:root\[data-theme="light"\]\s+#dir-tree\s+\.tree-item:hover:not\(\.selected\)\s*\{([^}]+)\}/);
+      expect(lightTreeHoverMatch).not.toBeNull();
+      expect(lightTreeHoverMatch[1]).toContain('background-color: rgba(var(--accent-rgb), 0.04) !important;');
+
+      const lightSmartHoverMatch = layoutContent.match(/:root\[data-theme="light"\]\s+\.smart-folder-item:hover:not\(\.selected\)\s*\{([^}]+)\}/);
+      expect(lightSmartHoverMatch).not.toBeNull();
+      expect(lightSmartHoverMatch[1]).toContain('background-color: rgba(var(--accent-rgb), 0.04) !important;');
+
       expect(layoutContent).toContain(':root[data-theme="light"] .bookmark-item.selected');
       expect(layoutContent).toContain(':root[data-theme="light"] #search-container');
       expect(layoutContent).toContain(':root[data-theme="light"] .custom-select');
