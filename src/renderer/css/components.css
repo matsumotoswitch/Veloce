@@ -222,14 +222,6 @@ input[type="range"]:focus {
   transition: stroke 0.2s ease, filter 0.2s ease;
 }
 
-#open-cache-btn:hover svg {
-  stroke: var(--glow-gold);
-}
-
-#clear-cache-btn:hover svg {
-  stroke: var(--danger-red);
-}
-
 
 /* --- アイコン・テキストのアウトライン発光アニメーション (背景を光らせず輪郭線のみ発光) --- */
 @keyframes outline-glow-anim {
@@ -315,21 +307,21 @@ input[type="range"]:focus {
   margin-top: 18px;
   padding: 8px 18px;
   font-size: var(--font-size-sm);
-  color: var(--text-color);
-  background-color: var(--input-bg);
-  border: 1px solid var(--border-color);
+  color: var(--text-light);
+  background-color: rgba(var(--overlay-rgb), 0.1);
+  border: none;
   border-radius: var(--radius-sm);
   cursor: pointer;
   pointer-events: auto;
-  transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.1s ease;
+  transition: background-color 0.2s, filter 0.15s, transform 0.1s ease;
   user-select: none;
   -webkit-user-select: none;
 }
 
 .empty-state-clear-btn:hover {
-  background-color: var(--accent-hover-tint);
-  border-color: var(--border-color-light);
-  color: var(--text-white);
+  background-color: rgba(var(--overlay-rgb), 0.16);
+  filter: brightness(1.2);
+  transform: translateY(-1px);
 }
 
 .empty-state-clear-btn:active {

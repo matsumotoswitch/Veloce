@@ -1178,7 +1178,7 @@ table#file-table {
   overflow: auto;
   scrollbar-gutter: stable;
   flex: 1;
-  font-size: var(--font-size-base);
+  font-size: var(--font-size-sm);
   min-height: 0;
   padding: 8px 8px 8px 12px;
   border-right: 1px solid var(--border-color);
@@ -1255,7 +1255,7 @@ table#file-table {
   display: inline-flex;
   align-items: center;
   margin-right: 4px;
-  font-size: var(--font-size-base);
+  font-size: var(--font-size-sm);
   color: var(--accent-hover);
 }
 

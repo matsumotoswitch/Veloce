@@ -117,7 +117,11 @@
 }
 
 .dialog-btn.cancel {
-  background-color: var(--modal-border);
+  background-color: rgba(var(--overlay-rgb), 0.1);
+}
+
+.dialog-btn:not(.primary):not(.danger):hover:not(:disabled) {
+  background-color: rgba(var(--overlay-rgb), 0.2);
 }
 
 .dialog-btn.primary {
@@ -128,6 +132,14 @@
 .dialog-btn.danger {
   background-color: var(--danger-red);
   color: var(--text-on-accent);
+}
+
+:root[data-theme="light"] .dialog-btn.primary {
+  background-color: #2b93d1;
+}
+
+:root[data-theme="light"] .dialog-btn.danger {
+  background-color: #d2483b;
 }
 
 .dialog-input:focus {
@@ -628,10 +640,10 @@ input:-webkit-autofill:focus {
 /* ダイアログやモーダルの閉じるボタン */
 .dialog-close-btn,
 .close-btn {
-  background: transparent;
+  background-color: rgba(var(--overlay-rgb), 0.08);
   border: none;
   color: var(--text-color);
-  opacity: 0.6;
+  opacity: 0.8;
   cursor: pointer;
   padding: 4px;
   display: inline-flex;
@@ -643,9 +655,9 @@ input:-webkit-autofill:focus {
 
 .dialog-close-btn:hover,
 .close-btn:hover {
-  color: var(--danger-red) !important;
+  color: var(--text-light);
   opacity: 1;
-  background-color: rgba(var(--danger-rgb), 0.12);
+  background-color: rgba(var(--overlay-rgb), 0.16);
 }
 
 .dialog-close-btn:active,
@@ -787,7 +799,7 @@ input:-webkit-autofill:focus {
 .diff-copy-btn {
   cursor: pointer;
   color: var(--text-color);
-  opacity: 0.6;
+  opacity: 0.8;
   display: inline-flex;
   align-items: center;
   justify-content: center;
