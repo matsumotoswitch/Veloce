@@ -760,7 +760,7 @@ pub(crate) fn generate_video_thumbnail_sync(path: &str) -> Option<Vec<u8>> {
             return Some(stdout); // JPEG bytes
         }
 
-        use windows::core::{HSTRING, PCWSTR, ComInterface};
+        use windows::core::{HSTRING, PCWSTR, Interface};
         use windows::Win32::UI::Shell::{
             SHCreateItemFromParsingName, IShellItemImageFactory, SIIGBF_THUMBNAILONLY
         };
@@ -810,8 +810,8 @@ pub(crate) fn generate_video_thumbnail_sync(path: &str) -> Option<Vec<u8>> {
             };
 
             let mut bm = BITMAP::default();
-            if GetObjectW(hbitmap, std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut c_void)) == 0 {
-                let _ = DeleteObject(hbitmap);
+            if GetObjectW(hbitmap.into(), std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut c_void)) == 0 {
+                let _ = DeleteObject(hbitmap.into());
                 if should_uninit {
                     let _ = CoUninitialize();
                 }
@@ -850,7 +850,7 @@ pub(crate) fn generate_video_thumbnail_sync(path: &str) -> Option<Vec<u8>> {
             );
 
             let _ = DeleteDC(hdc);
-            let _ = DeleteObject(hbitmap);
+            let _ = DeleteObject(hbitmap.into());
             if should_uninit {
                 let _ = CoUninitialize();
             }

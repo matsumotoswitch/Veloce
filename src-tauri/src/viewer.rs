@@ -284,15 +284,15 @@ pub async fn open_viewer(
                     std::thread::sleep(std::time::Duration::from_millis(50));
                     if let Some(win) = app_clone.get_window(&label_clone) {
                         if let Ok(hwnd_ptr) = win.hwnd() {
-                            let hwnd = windows::Win32::Foundation::HWND(hwnd_ptr.0 as isize);
+                            let hwnd = windows::Win32::Foundation::HWND(hwnd_ptr.0 as *mut std::ffi::c_void);
                             unsafe {
                                 use windows::Win32::UI::WindowsAndMessaging::{
                                     SetForegroundWindow, SetWindowPos, HWND_TOPMOST, HWND_NOTOPMOST, SWP_NOMOVE,
                                     SWP_NOSIZE,
                                 };
-                                let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+                                let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
                                 let _ = SetForegroundWindow(hwnd);
-                                let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+                                let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
                             }
                         }
                     }
@@ -345,7 +345,7 @@ pub async fn open_viewer(
             std::thread::sleep(std::time::Duration::from_millis(50));
             if let Some(win) = app_clone.get_window(&label_clone) {
                 if let Ok(hwnd_ptr) = win.hwnd() {
-                    let hwnd = windows::Win32::Foundation::HWND(hwnd_ptr.0 as isize);
+                    let hwnd = windows::Win32::Foundation::HWND(hwnd_ptr.0 as *mut std::ffi::c_void);
                     unsafe {
                         use windows::Win32::UI::WindowsAndMessaging::{
                             SetForegroundWindow, SetWindowPos, HWND_TOPMOST, HWND_NOTOPMOST, SWP_NOMOVE,
@@ -353,7 +353,7 @@ pub async fn open_viewer(
                         };
                         let _ = SetWindowPos(
                             hwnd,
-                            HWND_TOPMOST,
+                            Some(HWND_TOPMOST),
                             0,
                             0,
                             0,
@@ -363,7 +363,7 @@ pub async fn open_viewer(
                         let _ = SetForegroundWindow(hwnd);
                         let _ = SetWindowPos(
                             hwnd,
-                            HWND_NOTOPMOST,
+                            Some(HWND_NOTOPMOST),
                             0,
                             0,
                             0,
@@ -387,14 +387,14 @@ pub fn show_window(window: tauri::Window) {
     #[cfg(target_os = "windows")]
     {
         if let Ok(hwnd_ptr) = window.hwnd() {
-            let hwnd = windows::Win32::Foundation::HWND(hwnd_ptr.0 as isize);
+            let hwnd = windows::Win32::Foundation::HWND(hwnd_ptr.0 as *mut std::ffi::c_void);
             unsafe {
                 use windows::Win32::UI::WindowsAndMessaging::{
                     SetForegroundWindow, SetWindowPos, HWND_TOPMOST, HWND_NOTOPMOST, SWP_NOMOVE, SWP_NOSIZE,
                 };
-                let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+                let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
                 let _ = SetForegroundWindow(hwnd);
-                let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+                let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
             }
         }
     }
@@ -467,14 +467,15 @@ pub fn arrange_viewers(app: tauri::AppHandle, caller_window: tauri::Window) {
     #[cfg(target_os = "windows")]
     {
         if let Ok(hwnd_ptr) = caller_window.hwnd() {
-            let hwnd = windows::Win32::Foundation::HWND(hwnd_ptr.0 as isize);
+            let hwnd_raw = hwnd_ptr.0 as isize;
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(50));
+                let hwnd = windows::Win32::Foundation::HWND(hwnd_raw as *mut std::ffi::c_void);
                 unsafe {
                     use windows::Win32::UI::WindowsAndMessaging::{
                         SetForegroundWindow, SetWindowPos, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE,
                     };
-                    let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+                    let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
                     let _ = SetForegroundWindow(hwnd);
                 }
             });

@@ -4395,19 +4395,16 @@ impl SingleInstanceGuard {
     #[cfg(windows)]
     fn acquire(mutex_name: &str, event_name: &str) -> Result<Option<Self>, String> {
         use windows::core::{HSTRING, PCWSTR};
-        use windows::Win32::Foundation::{CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS};
+        use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
         use windows::Win32::System::Threading::{CreateEventW, CreateMutexW};
 
         let mutex_hname = HSTRING::from(mutex_name);
         let handle = unsafe {
-            CreateMutexW(None, BOOL(0), PCWSTR::from_raw(mutex_hname.as_ptr()))
+            CreateMutexW(None, false, PCWSTR::from_raw(mutex_hname.as_ptr()))
         }
         .map_err(|e| format!("CreateMutexW failed: {}", e))?;
 
-        let already_exists = match unsafe { GetLastError() } {
-            Ok(()) => false,
-            Err(e) => e.code() == ERROR_ALREADY_EXISTS.to_hresult(),
-        };
+        let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
 
         if already_exists {
             unsafe {
@@ -4419,13 +4416,13 @@ impl SingleInstanceGuard {
 
         let event_hname = HSTRING::from(event_name);
         let activate_event = unsafe {
-            CreateEventW(None, BOOL(0), BOOL(0), PCWSTR::from_raw(event_hname.as_ptr()))
+            CreateEventW(None, false, false, PCWSTR::from_raw(event_hname.as_ptr()))
         }
         .ok()
-        .map(|h| h.0);
+        .map(|h| h.0 as isize);
 
         Ok(Some(Self {
-            mutex_handle: parking_lot::Mutex::new(handle.0),
+            mutex_handle: parking_lot::Mutex::new(handle.0 as isize),
             activate_event: parking_lot::Mutex::new(activate_event),
             stop_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             listener_thread: parking_lot::Mutex::new(None),
@@ -4443,7 +4440,7 @@ impl SingleInstanceGuard {
     #[cfg(windows)]
     fn notify_existing_instance(event_name: &str) {
         use windows::core::{HSTRING, PCWSTR};
-        use windows::Win32::Foundation::{CloseHandle, BOOL};
+        use windows::Win32::Foundation::CloseHandle;
         use windows::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE};
         use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
 
@@ -4452,7 +4449,7 @@ impl SingleInstanceGuard {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
             if let Ok(ev) = OpenEventW(
                 EVENT_MODIFY_STATE,
-                BOOL(0),
+                false,
                 PCWSTR::from_raw(event_hname.as_ptr()),
             ) {
                 let _ = SetEvent(ev);
@@ -4481,7 +4478,9 @@ impl SingleInstanceGuard {
             use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
 
             loop {
-                let wait_res = unsafe { WaitForSingleObject(HANDLE(ev_raw), INFINITE) };
+                let wait_res = unsafe {
+                    WaitForSingleObject(HANDLE(ev_raw as *mut std::ffi::c_void), INFINITE)
+                };
                 if stop_flag.load(std::sync::atomic::Ordering::Acquire) {
                     break;
                 }
@@ -4510,7 +4509,7 @@ impl SingleInstanceGuard {
         self.stop_flag.store(true, std::sync::atomic::Ordering::Release);
         if let Some(ev_raw) = *self.activate_event.lock() {
             unsafe {
-                let _ = SetEvent(HANDLE(ev_raw));
+                let _ = SetEvent(HANDLE(ev_raw as *mut std::ffi::c_void));
             }
         }
         if let Some(jh) = self.listener_thread.lock().take() {
@@ -4518,13 +4517,13 @@ impl SingleInstanceGuard {
         }
         if let Some(ev_raw) = self.activate_event.lock().take() {
             unsafe {
-                let _ = CloseHandle(HANDLE(ev_raw));
+                let _ = CloseHandle(HANDLE(ev_raw as *mut std::ffi::c_void));
             }
         }
         let mut mutex_guard = self.mutex_handle.lock();
         if *mutex_guard != 0 {
             unsafe {
-                let _ = CloseHandle(HANDLE(*mutex_guard));
+                let _ = CloseHandle(HANDLE(*mutex_guard as *mut std::ffi::c_void));
             }
             *mutex_guard = 0;
         }
@@ -4559,14 +4558,14 @@ fn bring_main_window_to_front(window: &tauri::Window) {
                 HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE,
             };
 
-            let hwnd = HWND(hwnd_ptr.0 as isize);
+            let hwnd = HWND(hwnd_ptr.0 as *mut std::ffi::c_void);
             unsafe {
                 if IsIconic(hwnd).as_bool() {
                     let _ = ShowWindow(hwnd, SW_RESTORE);
                 }
                 let _ = SetWindowPos(
                     hwnd,
-                    HWND_TOPMOST,
+                    Some(HWND_TOPMOST),
                     0,
                     0,
                     0,
@@ -4575,7 +4574,7 @@ fn bring_main_window_to_front(window: &tauri::Window) {
                 );
                 let _ = SetWindowPos(
                     hwnd,
-                    HWND_NOTOPMOST,
+                    Some(HWND_NOTOPMOST),
                     0,
                     0,
                     0,
