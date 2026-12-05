@@ -210,7 +210,7 @@
 }
 
 :root[data-theme="light"] #search-container:focus-within {
-  background: #e1e2e7;
+  background: var(--input-focus-bg);
   border-color: var(--accent-color);
   box-shadow: 0 0 0 2px var(--accent-focus-ring);
 }

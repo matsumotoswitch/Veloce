@@ -101,15 +101,20 @@ describe('Theme Architecture (Dual Theme: Dark & Light Mode Architecture)', () =
     const layoutContent = fs.readFileSync(layoutCssPath, 'utf-8');
 
     it('should define light theme overrides block in variables.css with Tokyo Night Light tokens', () => {
-      expect(variablesContent).toContain(':root[data-theme="light"]');
-      expect(variablesContent).toContain('--bg-color: #e1e2e7;');
-      expect(variablesContent).toContain('--panel-bg: #d5d6db;');
-      expect(variablesContent).toContain('--top-bar-bg: #d5d6db;');
-      expect(variablesContent).toContain('--bookmark-bar-bg: #d5d6db;');
-      expect(variablesContent).toContain('--tab-inactive-bg: #c4c8da;');
-      expect(variablesContent).toContain('--titlebar-bg: #b6bbd0;');
-      expect(variablesContent).toContain('--text-color: #343b58;');
-      expect(variablesContent).toContain('--accent-color: #2e7de9;');
+      const lightBlockMatch = variablesContent.match(/:root\[data-theme="light"\]\s*\{([^}]+)\}/);
+      expect(lightBlockMatch).not.toBeNull();
+      const lightBlock = lightBlockMatch[1];
+      expect(lightBlock).toContain('--bg-color: #e1e2e7;');
+      expect(lightBlock).toContain('--panel-bg: #d5d6db;');
+      expect(lightBlock).toContain('--top-bar-bg: #d5d6db;');
+      expect(lightBlock).toContain('--bookmark-bar-bg: #d5d6db;');
+      expect(lightBlock).toContain('--tab-inactive-bg: #c4c8da;');
+      expect(lightBlock).toContain('--titlebar-bg: #b6bbd0;');
+      expect(lightBlock).toContain('--text-color: #343b58;');
+      expect(lightBlock).toContain('--accent-color: #257e8c;');
+      expect(lightBlock).toContain('--accent-rgb: 37, 126, 140;');
+      expect(lightBlock).toContain('--accent-hover: #2e96a6;');
+      expect(lightBlock).toContain('--accent-hover-rgb: 46, 150, 166;');
     });
 
     it('should configure light theme pane hierarchy and unified header/resizer rules in layout.css', () => {
@@ -179,6 +184,10 @@ describe('Theme Architecture (Dual Theme: Dark & Light Mode Architecture)', () =
       expect(lightSearchMatch[1]).toContain('border: 1px solid var(--border-color);');
       expect(lightSearchMatch[1]).toContain('border-radius: var(--radius-sm);');
       expect(lightSearchMatch[1]).not.toContain('border-radius: 14px;');
+
+      const lightSearchFocusMatch = layoutContent.match(/:root\[data-theme="light"\]\s+#search-container:focus-within\s*\{([^}]+)\}/);
+      expect(lightSearchFocusMatch).not.toBeNull();
+      expect(lightSearchFocusMatch[1]).toContain('background: var(--input-focus-bg);');
 
       const lightSelectMatch = layoutContent.match(/:root\[data-theme="light"\]\s+\.custom-select\s*\{([^}]+)\}/);
       expect(lightSelectMatch).not.toBeNull();
