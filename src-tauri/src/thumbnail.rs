@@ -294,6 +294,7 @@ pub(crate) async fn generate_thumbnail_batch(
 
     // 呼び出し時点の世代を記録し、フォルダ切り替え後は未着手アイテムの生成を打ち切る
     let start_epoch = current_thumbnail_batch_epoch();
+    let _fg_guard = crate::ForegroundLoadGuard::acquire();
     let app_handle = app.clone();
     let results = tokio::task::spawn_blocking(move || {
         use tauri::Manager;
@@ -1194,61 +1195,173 @@ pub(crate) fn precache_entries_chunk(
     (meta_committed, thumb_committed)
 }
 
+/// プリキャッシュ（再帰的な全ファイル情報取得）の世代カウンタ。
+/// 新しいプリキャッシュ開始時にインクリメントされ、実行中の古いプリキャッシュは次の境界で停止する。
+static PRECACHE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 現在のプリキャッシュ世代番号を取得する。
+pub(crate) fn current_precache_epoch() -> u64 {
+    PRECACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// プリキャッシュ世代を 1 進め、新しい世代番号を返す。
+pub(crate) fn advance_precache_epoch() -> u64 {
+    PRECACHE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
+}
+
+/// プリキャッシュの走査中およびチャンク開始前における制御判定結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrecacheControl {
+    /// そのまま次の処理へ進む
+    Continue,
+    /// 表のフォルダ読み込み・可視背景処理が進行中のため短時間待機して譲る
+    Yield,
+    /// 新しいプリキャッシュが開始されたため停止（置き換え）する
+    Superseded,
+}
+
+/// プリキャッシュの続行・待機・停止を判定する純粋関数。
+/// 新規プリキャッシュによる置き換え判定（`Superseded`）を表処理待機（`Yield`）より優先する。
+pub(crate) fn decide_precache_control(
+    my_epoch: u64,
+    current_epoch: u64,
+    foreground_active: usize,
+) -> PrecacheControl {
+    if my_epoch != current_epoch {
+        PrecacheControl::Superseded
+    } else if foreground_active > 0 {
+        PrecacheControl::Yield
+    } else {
+        PrecacheControl::Continue
+    }
+}
+
+/// プリキャッシュが次の処理ステップへ進める状態になるまで短い間隔でポーリング待機する。
+/// 続行可能になれば `true`、新世代へ置き換えられた場合は即座に `false` を返す。
+pub(crate) fn wait_for_precache_turn_with<FEpoch, FActive>(
+    my_epoch: u64,
+    get_current_epoch: FEpoch,
+    get_foreground_active: FActive,
+    poll_interval: std::time::Duration,
+) -> bool
+where
+    FEpoch: Fn() -> u64,
+    FActive: Fn() -> usize,
+{
+    loop {
+        match decide_precache_control(my_epoch, get_current_epoch(), get_foreground_active()) {
+            PrecacheControl::Continue => return true,
+            PrecacheControl::Superseded => return false,
+            PrecacheControl::Yield => std::thread::sleep(poll_interval),
+        }
+    }
+}
+
+/// 実行環境のグローバル世代・表読み込みカウンタを用いてプリキャッシュの待機／停止判定を行う。
+fn wait_for_precache_turn(my_epoch: u64) -> bool {
+    wait_for_precache_turn_with(
+        my_epoch,
+        current_precache_epoch,
+        crate::foreground_load_active_count,
+        std::time::Duration::from_millis(50),
+    )
+}
+
+/// 指定ディレクトリ配下のメディアファイルを再帰走査し、32件チャンクでメタデータとサムネイルをDBへ事前保存する。
+/// チャンク開始前および走査中に表のフォルダ読み込みが進行中の場合は完了まで待機してリソースを譲り、
+/// 新たなプリキャッシュが開始された場合は次の境界で停止して `"superseded"` を返す（完走時は `"completed"`）。
 #[tauri::command]
 pub(crate) async fn precache_directory_recursively(
     window: tauri::Window,
     target_path: String,
     state: tauri::State<'_, AppState>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let db_conn = state.db_conn.clone();
+    let my_epoch = advance_precache_epoch();
+
     tokio::task::spawn_blocking(move || {
-        let entries: Vec<(String, u64, u64, u64)> = jwalk::WalkDir::new(&target_path)
+        if !wait_for_precache_turn(my_epoch) {
+            return Ok("superseded".to_string());
+        }
+
+        const WALK_YIELD_INTERVAL: usize = 256;
+        let mut entries: Vec<(String, u64, u64, u64)> = Vec::new();
+        let mut scanned_count: usize = 0;
+
+        for walk_entry in jwalk::WalkDir::new(&target_path)
             .skip_hidden(false)
             .into_iter()
             .filter_map(|e| e.ok())
-            .filter(|e| {
-                e.path()
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .map(|ext| {
-                        let ext_lower = ext.to_ascii_lowercase();
-                        matches!(ext_lower.as_str(), "png" | "jpg" | "jpeg" | "webp")
-                            || crate::audio::is_audio_extension(&ext_lower)
-                    })
-                    .unwrap_or(false)
-            })
-            .map(|entry| {
-                let path = entry.path().to_string_lossy().to_string();
-                let metadata = entry.metadata().ok();
-                let mtime = metadata
-                    .as_ref()
-                    .and_then(|m| m.modified().ok())
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0);
-                let ctime = metadata
-                    .as_ref()
-                    .and_then(|m| m.created().ok())
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0);
-                let size = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
-                (path, mtime, ctime, size)
-            })
-            .collect();
+        {
+            scanned_count += 1;
+            if scanned_count % WALK_YIELD_INTERVAL == 0 && !wait_for_precache_turn(my_epoch) {
+                return Ok("superseded".to_string());
+            }
+
+            let is_supported = walk_entry
+                .path()
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|ext| {
+                    let ext_lower = ext.to_ascii_lowercase();
+                    matches!(ext_lower.as_str(), "png" | "jpg" | "jpeg" | "webp")
+                        || crate::audio::is_audio_extension(&ext_lower)
+                })
+                .unwrap_or(false);
+            if !is_supported {
+                continue;
+            }
+
+            let path = walk_entry.path().to_string_lossy().to_string();
+            let metadata = walk_entry.metadata().ok();
+            let mtime = metadata
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let ctime = metadata
+                .as_ref()
+                .and_then(|m| m.created().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let size = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
+            entries.push((path, mtime, ctime, size));
+        }
+
+        // 走査完了後・チャンク処理突入前に必ず1回確認する
+        if !wait_for_precache_turn(my_epoch) {
+            return Ok("superseded".to_string());
+        }
 
         let total = entries.len();
 
         // 32件単位の並列チャンクでサムネイル生成・メタデータ抽出をマルチスレッド計算し、チャンクごとに一括トランザクション保存
         for (chunk_idx, chunk) in entries.chunks(32).enumerate() {
+            // チャンク境界でのみ表処理への譲り待機および新規プリキャッシュへの置き換え確認を行う
+            if !wait_for_precache_turn(my_epoch) {
+                return Ok("superseded".to_string());
+            }
+
             let _ = precache_entries_chunk(chunk, &db_conn);
+
+            if current_precache_epoch() != my_epoch {
+                return Ok("superseded".to_string());
+            }
+
             let processed = std::cmp::min((chunk_idx + 1) * 32, total);
             let _ = window.emit("precache-progress", (processed, total));
         }
-        Ok(())
+
+        if current_precache_epoch() != my_epoch {
+            Ok("superseded".to_string())
+        } else {
+            Ok("completed".to_string())
+        }
     })
     .await
-    .unwrap_or(Ok(()))
+    .unwrap_or_else(|_| Ok("superseded".to_string()))
 }
 
 
@@ -2613,6 +2726,100 @@ mod tests {
         assert_eq!(res2.len(), 1);
         assert!(res2[0].url.contains(&format!("mtime={}", mtime2)), "新しいmtime2でURLが構築されること");
         assert_eq!(state.get_mtime(&img_str), Some(mtime2));
+    }
+
+    #[test]
+    fn test_decide_precache_control_states_and_priority() {
+        // 世代一致かつ表読み込みなし -> 続行
+        assert_eq!(decide_precache_control(3, 3, 0), PrecacheControl::Continue);
+        // 世代一致かつ表読み込み進行中 -> 譲り待機
+        assert_eq!(decide_precache_control(3, 3, 1), PrecacheControl::Yield);
+        assert_eq!(decide_precache_control(3, 3, 4), PrecacheControl::Yield);
+        // 新世代に置き換わっていれば表読み込みの有無にかかわらず即時停止（Superseded優先）
+        assert_eq!(decide_precache_control(3, 4, 0), PrecacheControl::Superseded);
+        assert_eq!(decide_precache_control(3, 4, 2), PrecacheControl::Superseded);
+    }
+
+    #[test]
+    fn test_wait_for_precache_turn_yields_then_resumes_when_foreground_finishes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let fg_active = Arc::new(AtomicUsize::new(1));
+        let fg_clone = fg_active.clone();
+
+        // 別スレッドで短時間後に表読み込み完了を模擬
+        let finisher = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            fg_clone.store(0, Ordering::Release);
+        });
+
+        let start = std::time::Instant::now();
+        let resumed = wait_for_precache_turn_with(
+            10,
+            || 10,
+            || fg_active.load(Ordering::Acquire),
+            std::time::Duration::from_millis(5),
+        );
+        finisher.join().unwrap();
+
+        assert!(resumed, "表読み込み完了後に待機が解除されて続行できること");
+        assert!(
+            start.elapsed() >= std::time::Duration::from_millis(20),
+            "表読み込み完了まで実際に待機していたこと"
+        );
+    }
+
+    #[test]
+    fn test_wait_for_precache_turn_stops_immediately_when_superseded_during_yield() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+
+        let epoch = Arc::new(AtomicU64::new(5));
+        let epoch_clone = epoch.clone();
+
+        // 表読み込みが進行中のまま、別スレッドで新しいプリキャッシュ世代へ進める
+        let replacer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            epoch_clone.store(6, Ordering::Release);
+        });
+
+        let resumed = wait_for_precache_turn_with(
+            5,
+            || epoch.load(Ordering::Acquire),
+            || 1, // 表処理はずっと進行中のまま
+            std::time::Duration::from_millis(5),
+        );
+        replacer.join().unwrap();
+
+        assert!(!resumed, "待機中に新世代へ置き換えられたら false を返して停止すること");
+    }
+
+    #[test]
+    fn test_precache_epoch_advance_and_foreground_load_guard_raii() {
+        let ep1 = advance_precache_epoch();
+        assert_eq!(current_precache_epoch(), ep1);
+        assert_eq!(decide_precache_control(ep1, current_precache_epoch(), 0), PrecacheControl::Continue);
+
+        let ep2 = advance_precache_epoch();
+        assert!(ep2 > ep1);
+        assert_eq!(decide_precache_control(ep1, current_precache_epoch(), 0), PrecacheControl::Superseded);
+        assert_eq!(decide_precache_control(ep2, current_precache_epoch(), 0), PrecacheControl::Continue);
+
+        // ForegroundLoadGuard が取得時に加算、Drop 時に必ず減算されること
+        let before = crate::foreground_load_active_count();
+        {
+            let _g1 = crate::ForegroundLoadGuard::acquire();
+            assert!(crate::foreground_load_active_count() >= before + 1);
+            {
+                let _g2 = crate::ForegroundLoadGuard::acquire();
+                assert!(crate::foreground_load_active_count() >= before + 2);
+            }
+        }
+        assert!(
+            crate::foreground_load_active_count() <= before || crate::foreground_load_active_count() == before,
+            "全ガード解放後に自身の加算分が残留しないこと"
+        );
     }
 
 }

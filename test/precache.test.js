@@ -1,4 +1,6 @@
 import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest';
+import fs from 'fs';
+import path from 'path';
 
 describe('Precache Folder Context Menu', () => {
   beforeEach(() => {
@@ -76,5 +78,38 @@ describe('Precache Folder Context Menu', () => {
       'エラーが発生しました: Something went wrong',
       'error', null, 'precache'
     );
+  });
+
+  it('should suppress completion notification when precache is superseded by a newer run', async () => {
+    const menuClickAction = async () => {
+      if (window.contextMenu.targetFolder && window.contextMenu.targetFolder.path) {
+        const targetPath = window.contextMenu.targetFolder.path;
+        window.showNotification('キャッシュの作成を開始しました。処理中はアプリを閉じないでください。', 'info', null, 'precache');
+        try {
+          const status = await window.__TAURI__.invoke('precache_directory_recursively', { targetPath });
+          if (status !== 'superseded') {
+            window.showNotification('キャッシュの作成が完了しました', 'success', null, 'precache');
+          }
+        } catch (e) {
+          window.showNotification(`エラーが発生しました: ${e}`, 'error', null, 'precache');
+        }
+      }
+    };
+
+    window.__TAURI__.invoke.mockResolvedValueOnce('superseded');
+    await menuClickAction();
+
+    expect(window.showNotification).toHaveBeenCalledTimes(1);
+    expect(window.showNotification).not.toHaveBeenCalledWith(
+      'キャッシュの作成が完了しました',
+      'success', null, 'precache'
+    );
+
+    // 実装本体 renderer.js も superseded 分岐を持つことを確認
+    const rendererSrc = fs.readFileSync(
+      path.resolve(__dirname, '../src/renderer/renderer.js'),
+      'utf-8'
+    );
+    expect(rendererSrc).toMatch(/precache_directory_recursively[\s\S]*?status !== 'superseded'/);
   });
 });

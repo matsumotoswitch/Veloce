@@ -521,6 +521,33 @@ pub(crate) fn advance_metadata_bg_epoch() -> u64 {
     METADATA_BG_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
 }
 
+/// 表のフォルダ読み込みおよび可視フォルダ向け背景処理の実行中件数を追跡するカウンタ。
+/// プリキャッシュ（`precache_directory_recursively`）は本カウンタが 0 になるまでチャンク開始を待機して譲る。
+static FOREGROUND_LOAD_ACTIVE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// 表のフォルダ読み込みおよび可視フォルダ向け背景処理の生存期間を表す RAII ガード。
+/// 正常完了・早期 return・パニックのいずれでも `Drop` で必ずデクリメントされる。
+pub(crate) struct ForegroundLoadGuard;
+
+impl ForegroundLoadGuard {
+    pub(crate) fn acquire() -> Self {
+        FOREGROUND_LOAD_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for ForegroundLoadGuard {
+    fn drop(&mut self) {
+        FOREGROUND_LOAD_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// 現在進行中の表フォルダ読み込み・可視フォルダ向け背景処理の件数を返す。
+pub(crate) fn foreground_load_active_count() -> usize {
+    FOREGROUND_LOAD_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// バックグラウンドメタデータ解析タスクが処理を継続すべきかを判定する。
 /// 自身の世代が最新世代と一致し、かつ現在のディレクトリが対象パスと一致する場合のみ `true` を返す。
 pub(crate) fn should_continue_metadata_bg_task(
@@ -720,6 +747,8 @@ fn load_directory(
     // 旧フォルダ向けに実行中のサムネイル一括生成およびバックグラウンドメタデータ解析へ打ち切りを通知する
     advance_thumbnail_batch_epoch();
     let metadata_bg_epoch = advance_metadata_bg_epoch();
+    // プリキャッシュへ表のフォルダ読み込み進行中であることを通知する RAII ガード
+    let load_fg_guard = ForegroundLoadGuard::acquire();
 
     // ディレクトリ変更時にRust側の状態をリセット
     state.all_files.write().clear();
@@ -736,6 +765,7 @@ fn load_directory(
     }
 
     tauri::async_runtime::spawn(async move {
+        let _load_fg_guard = load_fg_guard;
         let path_for_spawn = path_clone.clone();
         let is_smart_folder = path_for_spawn.starts_with("smart://");
 
@@ -936,7 +966,9 @@ fn load_directory(
                         let app_for_hydrate = app_clone.clone();
                         let path_for_hydrate = path_clone.clone();
                         let hydrate_epoch = metadata_bg_epoch;
+                        let hydrate_fg_guard = ForegroundLoadGuard::acquire();
                         tauri::async_runtime::spawn(async move {
+                            let _hydrate_fg_guard = hydrate_fg_guard;
                             tokio::time::sleep(std::time::Duration::from_millis(600)).await;
                             let updated_opt = tokio::task::spawn_blocking(move || {
                                 if let Some(state) = app_for_hydrate.try_state::<AppState>() {
@@ -1268,7 +1300,9 @@ fn load_directory(
 
         let app_for_bg = app_clone.clone();
         let path_for_bg = path_clone.clone();
+        let meta_bg_fg_guard = ForegroundLoadGuard::acquire();
         tauri::async_runtime::spawn(async move {
+            let _meta_bg_fg_guard = meta_bg_fg_guard;
             // フォルダ表示直後の画面内サムネイル初期生成（フロントエンド）に CPU とディスク I/O を優先配分するため、
             // メタデータ全件解析タスクの開始を 800ms 遅延させる
             tokio::time::sleep(std::time::Duration::from_millis(800)).await;

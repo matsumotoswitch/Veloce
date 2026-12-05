@@ -1046,8 +1046,10 @@ const menuPrecacheFolder = createMenuItem('これ以下のファイル情報を�
     const path = contextMenu.targetFolder.path;
     showNotification('キャッシュの作成を開始しました。処理中はアプリを閉じないでください。', 'info', null, 'precache');
     try {
-      await window.__TAURI__.invoke('precache_directory_recursively', { targetPath: path });
-      showNotification('キャッシュの作成が完了しました', 'success', null, 'precache');
+      const status = await window.__TAURI__.invoke('precache_directory_recursively', { targetPath: path });
+      if (status !== 'superseded') {
+        showNotification('キャッシュの作成が完了しました', 'success', null, 'precache');
+      }
     } catch (e) {
       showNotification(`エラーが発生しました: ${e}`, 'error', null, 'precache');
     }
