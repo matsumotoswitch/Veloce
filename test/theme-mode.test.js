@@ -136,8 +136,10 @@ describe('Theme Architecture (Dual Theme: Dark & Light Mode Architecture)', () =
       expect(layoutContent).toContain('color: var(--text-on-accent) !important;');
     });
 
-    it('should define modern selection style rules (light tint background + crisp cyan indicator line) in layout.css', () => {
-      expect(layoutContent).toContain(':root[data-theme="light"] #file-table tr.selected');
+    it('should define light theme selection/hover rules and share base #file-table tr.selected style with dark theme', () => {
+      expect(layoutContent).not.toContain(':root[data-theme="light"] #file-table tr.selected');
+      expect(layoutContent).not.toContain(':root[data-theme="light"] #file-table tr.selected td:first-child');
+      expect(layoutContent).toContain(':root[data-theme="light"] #file-table tr:hover:not(.selected)');
       expect(layoutContent).toContain(':root[data-theme="light"] #dir-tree .tree-item.selected');
       expect(layoutContent).toContain(':root[data-theme="light"] .smart-folder-item.selected');
       expect(layoutContent).toContain(':root[data-theme="light"] .bookmark-item.selected');
@@ -283,6 +285,33 @@ describe('Theme Architecture (Dual Theme: Dark & Light Mode Architecture)', () =
       const darkRowMatch = layoutContent.match(/(?:^|\n)#file-table\s+tr\.selected\s*\{([^}]+)\}/);
       expect(darkRowMatch).not.toBeNull();
       expect(darkRowMatch[1]).not.toContain('box-shadow');
+    });
+
+    it('should scope virtual-scroll list spacer rules under #file-table to override #file-table td padding and border', () => {
+      const thumbnailCssPath = path.resolve(__dirname, '../src/renderer/css/thumbnail.css');
+      const thumbnailContent = fs.readFileSync(thumbnailCssPath, 'utf-8');
+
+      const spacerRowMatch = thumbnailContent.match(/#file-table\s+\.list-spacer-row\s*\{([^}]+)\}/);
+      expect(spacerRowMatch).not.toBeNull();
+      expect(spacerRowMatch[1]).toMatch(/border:\s*none;/);
+      expect(spacerRowMatch[1]).toMatch(/padding:\s*0;/);
+
+      const spacerCellMatch = thumbnailContent.match(/#file-table\s+\.list-spacer-cell\s*\{([^}]+)\}/);
+      expect(spacerCellMatch).not.toBeNull();
+      expect(spacerCellMatch[1]).toMatch(/padding:\s*0;/);
+      expect(spacerCellMatch[1]).toMatch(/border:\s*none;/);
+    });
+
+    it('should set var(--bg-color) background on #thumbnail-controls .custom-select to distinguish from header panel-bg', () => {
+      const thumbnailCssPath = path.resolve(__dirname, '../src/renderer/css/thumbnail.css');
+      const thumbnailContent = fs.readFileSync(thumbnailCssPath, 'utf-8');
+
+      const thumbSelectMatch = thumbnailContent.match(/#thumbnail-controls\s+\.custom-select\s*\{([^}]+)\}/);
+      expect(thumbSelectMatch).not.toBeNull();
+      expect(thumbSelectMatch[1]).toMatch(/background-color:\s*var\(--bg-color\);/);
+      expect(thumbSelectMatch[1]).toMatch(/height:\s*20px;/);
+      expect(thumbSelectMatch[1]).toMatch(/width:\s*160px\s*!important;/);
+      expect(thumbSelectMatch[1]).toMatch(/border:\s*1px solid var\(--border-color\);/);
     });
 
     it('should eliminate vertical borders on #file-table th and td', () => {

@@ -261,19 +261,11 @@
   background-color: var(--top-bar-bg) !important;
 }
 
-/* --- Chromeスタイル: 選択行スタイル (淡いシアンティント背景 + 左端シアンアクセント線) --- */
-:root[data-theme="light"] #file-table tr.selected {
-  background-color: rgba(var(--accent-rgb), 0.08) !important;
-  color: var(--text-color) !important;
-}
-
-:root[data-theme="light"] #file-table tr.selected td:first-child {
-  box-shadow: inset 3px 0 0 var(--accent-color);
-}
-
 :root[data-theme="light"] #file-table tr:hover:not(.selected) {
   background-color: rgba(var(--accent-rgb), 0.04) !important;
 }
+
+/* フォルダツリー・スマートフォルダのライト用選択・ホバースタイル */
 
 :root[data-theme="light"] #dir-tree .tree-item.selected {
   background-color: rgba(var(--accent-rgb), 0.08) !important;

@@ -30,7 +30,7 @@
   height: 20px;
   font-size: var(--font-size-xs);
   padding: 0 6px;
-  background-color: transparent;
+  background-color: var(--bg-color);
   border: 1px solid var(--border-color);
   width: 160px !important;
 }
@@ -87,13 +87,13 @@ img.thumbnail-img.loading {
 }
 
 
-/* リストスペーサー */
-.list-spacer-row {
+/* リストスペーサー（#file-table td / #file-list-body tr より高い詳細度で padding・border を無効化） */
+#file-table .list-spacer-row {
   border: none;
   padding: 0;
 }
 
-.list-spacer-cell {
+#file-table .list-spacer-cell {
   padding: 0;
   border: none;
 }
