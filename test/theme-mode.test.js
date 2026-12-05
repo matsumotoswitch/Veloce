@@ -258,7 +258,12 @@ describe('Theme Architecture (Dual Theme: Dark & Light Mode Architecture)', () =
       expect(lightSmartHoverMatch).not.toBeNull();
       expect(lightSmartHoverMatch[1]).toContain('background-color: rgba(var(--accent-rgb), 0.04) !important;');
 
-      expect(layoutContent).toContain(':root[data-theme="light"] .bookmark-item.selected');
+      const lightBookmarkSelMatch = layoutContent.match(/:root\[data-theme="light"\]\s+\.bookmark-item\.selected\s*\{([^}]+)\}/);
+      expect(lightBookmarkSelMatch).not.toBeNull();
+      expect(lightBookmarkSelMatch[1]).toContain('background-color: rgba(var(--accent-rgb), 0.25) !important;');
+      expect(lightBookmarkSelMatch[1]).toContain('color: var(--text-color) !important;');
+      expect(lightBookmarkSelMatch[1]).not.toContain('#2e7de9');
+      expect(lightBookmarkSelMatch[1]).not.toContain('#c4c8da');
       expect(layoutContent).toContain(':root[data-theme="light"] #search-container');
       expect(layoutContent).toContain(':root[data-theme="light"] .custom-select');
       expect(layoutContent).toContain('#bookmark-bar');
@@ -282,8 +287,7 @@ describe('Theme Architecture (Dual Theme: Dark & Light Mode Architecture)', () =
       const lightActiveTabAfterMatch = layoutContent.match(/:root\[data-theme="light"\]\s+#tab-container\s+\.tab-item\.active::after\s*\{([^}]+)\}/);
       expect(lightActiveTabAfterMatch).not.toBeNull();
       expect(lightActiveTabAfterMatch[1]).toContain('background-color: var(--top-bar-bg) !important;');
-      expect(layoutContent).toContain(':root[data-theme="light"] .bookmark-item:hover:not(.selected)');
-      expect(layoutContent).toContain('background-color: rgba(0, 0, 0, 0.06) !important;');
+      expect(layoutContent).not.toContain(':root[data-theme="light"] .bookmark-item:hover:not(.selected)');
       expect(layoutContent).toContain(':root[data-theme="light"] .titlebar #new-tab-btn');
       expect(layoutContent).toContain('opacity: 1 !important;');
       expect(layoutContent).toContain('border-left: 1px solid rgba(0, 0, 0, 0.08) !important;');

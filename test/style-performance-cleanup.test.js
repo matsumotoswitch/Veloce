@@ -49,8 +49,8 @@ describe('Style & Performance Cleanups (AGENTS.md & Code Quality)', () => {
       expect(cssContent).toMatch(/outline-glow-text-anim[\s\S]*?text-shadow:\s*0 0 2px var\(--text-light\)/);
     });
 
-    it('should tokenize bookmark-item.selected gradient and eliminate hardcoded rgba(28, 94, 105, ...)', () => {
-      expect(cssContent).toMatch(/\.bookmark-item\.selected\s*\{[^}]*background:\s*linear-gradient\(135deg,\s*rgba\(var\(--accent-rgb\),\s*0\.25\),\s*rgba\(var\(--accent-rgb\),\s*0\.35\)\);/);
+    it('should use flat accent tint token for bookmark-item.selected and eliminate hardcoded rgba(28, 94, 105, ...)', () => {
+      expect(cssContent).toMatch(/(?:^|\n)\.bookmark-item\.selected\s*\{[^}]*background:\s*var\(--accent-active-tint\);/);
       expect(cssContent).not.toContain('28, 94, 105');
     });
   });

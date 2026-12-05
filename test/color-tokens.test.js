@@ -270,8 +270,13 @@ describe('Design Token and Color Consistency (AGENTS.md Sec 2)', () => {
     expect(cssContent).toMatch(/#viewer-flash-effect\s*\{[^}]*transition:[^}]*var\(--transition-glow\)/);
   });
 
-  it('should use rgba(var(--accent-rgb), 0.35) for bookmark-item.selected gradient without hardcoded RGB values', () => {
-    expect(cssContent).toMatch(/\.bookmark-item\.selected\s*\{[^}]*background:\s*linear-gradient\(135deg,\s*rgba\(var\(--accent-rgb\),\s*0\.25\),\s*rgba\(var\(--accent-rgb\),\s*0\.35\)\);/);
+  it('should use flat accent tint tokens for bookmark-item hover and selected without gradients or hardcoded RGB values', () => {
+    expect(cssContent).toMatch(/\.bookmark-item:hover\s*\{[^}]*background-color:\s*var\(--accent-hover-tint\);/);
+    expect(cssContent).toMatch(/(?:^|\n)\.bookmark-item\.selected\s*\{[^}]*background:\s*var\(--accent-active-tint\);/);
+    const baseSelectedMatch = cssContent.match(/(?:^|\n)\.bookmark-item\.selected\s*\{([^}]+)\}/);
+    expect(baseSelectedMatch).not.toBeNull();
+    expect(baseSelectedMatch[1]).not.toContain('linear-gradient');
+    expect(baseSelectedMatch[1]).not.toContain('box-shadow');
     expect(cssContent).not.toContain('rgba(28, 94, 105');
   });
 
