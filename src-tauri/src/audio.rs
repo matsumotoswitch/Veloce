@@ -372,14 +372,14 @@ fn fill_from_raw_id3v2(id3v2: &Id3v2Tag, meta: &mut AudioMetadata) {
     assign_if_nonempty(&mut meta.album, id3v2.album().as_deref());
 
     for uslt in id3v2.unsync_text() {
-        assign_if_nonempty(&mut meta.lyrics, Some(uslt.content.as_str()));
+        assign_if_nonempty(&mut meta.lyrics, Some(uslt.content.as_ref()));
         if meta.lyrics.is_some() {
             break;
         }
     }
 
     for comm in id3v2.comments() {
-        assign_if_nonempty(&mut meta.comment, Some(comm.content.as_str()));
+        assign_if_nonempty(&mut meta.comment, Some(comm.content.as_ref()));
         if meta.comment.is_some() {
             break;
         }
@@ -391,7 +391,7 @@ fn fill_from_raw_id3v2(id3v2: &Id3v2Tag, meta: &mut AudioMetadata) {
                 if desc_lower.starts_with("itun") {
                     continue;
                 }
-                assign_if_nonempty(&mut meta.comment, Some(comm.content.as_str()));
+                assign_if_nonempty(&mut meta.comment, Some(comm.content.as_ref()));
                 if meta.comment.is_some() {
                     break;
                 }
@@ -408,7 +408,7 @@ fn fill_from_raw_id3v2(id3v2: &Id3v2Tag, meta: &mut AudioMetadata) {
                         assign_if_nonempty(&mut meta.recording_date, Some(formatted.as_str()));
                     }
                     Frame::Text(tf) => {
-                        assign_if_nonempty(&mut meta.recording_date, Some(tf.value.as_str()));
+                        assign_if_nonempty(&mut meta.recording_date, Some(tf.value.as_ref()));
                     }
                     _ => {}
                 }
@@ -419,8 +419,9 @@ fn fill_from_raw_id3v2(id3v2: &Id3v2Tag, meta: &mut AudioMetadata) {
         }
     }
     if meta.recording_date.is_none() {
-        if let Some(y) = id3v2.year() {
-            meta.recording_date = Some(y.to_string());
+        if let Some(d) = id3v2.date() {
+            let formatted = d.to_string();
+            assign_if_nonempty(&mut meta.recording_date, Some(formatted.as_str()));
         }
     }
 
@@ -429,22 +430,22 @@ fn fill_from_raw_id3v2(id3v2: &Id3v2Tag, meta: &mut AudioMetadata) {
             let desc_lower = ut.description.trim().to_ascii_lowercase();
             match desc_lower.as_str() {
                 "uslt" | "lyrics" | "unsyncedlyrics" | "unsynced_lyrics" | "lyric" => {
-                    assign_if_nonempty(&mut meta.lyrics, Some(ut.content.as_str()));
+                    assign_if_nonempty(&mut meta.lyrics, Some(ut.content.as_ref()));
                 }
                 "comment" | "comments" | "comm" | "description" => {
-                    assign_if_nonempty(&mut meta.comment, Some(ut.content.as_str()));
+                    assign_if_nonempty(&mut meta.comment, Some(ut.content.as_ref()));
                 }
                 "tdrc" | "recordingdate" | "recording_date" | "date" | "year" => {
-                    assign_if_nonempty(&mut meta.recording_date, Some(ut.content.as_str()));
+                    assign_if_nonempty(&mut meta.recording_date, Some(ut.content.as_ref()));
                 }
                 "tit2" | "title" => {
-                    assign_if_nonempty(&mut meta.title, Some(ut.content.as_str()));
+                    assign_if_nonempty(&mut meta.title, Some(ut.content.as_ref()));
                 }
                 "tpe1" | "artist" => {
-                    assign_if_nonempty(&mut meta.artist, Some(ut.content.as_str()));
+                    assign_if_nonempty(&mut meta.artist, Some(ut.content.as_ref()));
                 }
                 "talb" | "album" => {
-                    assign_if_nonempty(&mut meta.album, Some(ut.content.as_str()));
+                    assign_if_nonempty(&mut meta.album, Some(ut.content.as_ref()));
                 }
                 _ => {}
             }
@@ -527,16 +528,17 @@ fn parse_audio_metadata_internal(
         assign_if_nonempty(&mut meta.title, tag.title().as_deref());
         assign_if_nonempty(&mut meta.artist, tag.artist().as_deref());
         assign_if_nonempty(&mut meta.album, tag.album().as_deref());
-        assign_if_nonempty(&mut meta.lyrics, tag.get_string(&ItemKey::Lyrics));
+        assign_if_nonempty(&mut meta.lyrics, tag.get_string(ItemKey::Lyrics));
         assign_if_nonempty(&mut meta.comment, tag.comment().as_deref());
         assign_if_nonempty(
             &mut meta.recording_date,
-            tag.get_string(&ItemKey::RecordingDate)
-                .or_else(|| tag.get_string(&ItemKey::Year)),
+            tag.get_string(ItemKey::RecordingDate)
+                .or_else(|| tag.get_string(ItemKey::Year)),
         );
         if meta.recording_date.is_none() {
-            if let Some(y) = tag.year() {
-                meta.recording_date = Some(y.to_string());
+            if let Some(d) = tag.date() {
+                let formatted = d.to_string();
+                assign_if_nonempty(&mut meta.recording_date, Some(formatted.as_str()));
             }
         }
     }
@@ -839,6 +841,28 @@ mod tests {
         assert_eq!(meta.lyrics.as_deref(), Some("Line 1\nLine 2"));
         assert_eq!(meta.comment.as_deref(), Some("Recorded live in studio"));
         assert_eq!(meta.recording_date.as_deref(), Some("2026-11-05"));
+    }
+
+    #[test]
+    fn test_parse_mp3_year_only_recording_date() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("year_only.mp3");
+        // ID3v2.3 TYER のみ（TDAT なし）から年文字列が取得できること
+        let bytes = build_mp3_with_extended_tags(
+            "Year Only Song",
+            "Artist",
+            None,
+            None,
+            None,
+            Some(("2024", "")),
+            None,
+            10,
+        );
+        fs::write(&file_path, &bytes).unwrap();
+
+        let meta = parse_audio_metadata(&file_path.to_string_lossy());
+        assert!(meta.has_tags);
+        assert_eq!(meta.recording_date.as_deref(), Some("2024"));
     }
 
     #[test]
