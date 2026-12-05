@@ -100,16 +100,16 @@ describe('Theme Architecture (Dual Theme: Dark & Light Mode Architecture)', () =
     const layoutCssPath = path.resolve(__dirname, '../src/renderer/css/layout.css');
     const layoutContent = fs.readFileSync(layoutCssPath, 'utf-8');
 
-    it('should define light theme overrides block in variables.css with Win8.1 Chrome tokens', () => {
+    it('should define light theme overrides block in variables.css with Tokyo Night Light tokens', () => {
       expect(variablesContent).toContain(':root[data-theme="light"]');
-      expect(variablesContent).toContain('--bg-color: #f3f8fb;');
-      expect(variablesContent).toContain('--panel-bg: #e4eff6;');
-      expect(variablesContent).toContain('--top-bar-bg: #ffffff;');
-      expect(variablesContent).toContain('--bookmark-bar-bg: #ffffff;');
-      expect(variablesContent).toContain('--tab-inactive-bg: #a8d8fc;');
-      expect(variablesContent).toContain('--titlebar-bg: #b6e0fd;');
-      expect(variablesContent).toContain('--text-color: #1e2930;');
-      expect(variablesContent).toContain('--accent-color: #0288d1;');
+      expect(variablesContent).toContain('--bg-color: #e1e2e7;');
+      expect(variablesContent).toContain('--panel-bg: #d5d6db;');
+      expect(variablesContent).toContain('--top-bar-bg: #d5d6db;');
+      expect(variablesContent).toContain('--bookmark-bar-bg: #d5d6db;');
+      expect(variablesContent).toContain('--tab-inactive-bg: #c4c8da;');
+      expect(variablesContent).toContain('--titlebar-bg: #b6bbd0;');
+      expect(variablesContent).toContain('--text-color: #343b58;');
+      expect(variablesContent).toContain('--accent-color: #2e7de9;');
     });
 
     it('should configure light theme pane hierarchy and unified header/resizer rules in layout.css', () => {
@@ -147,12 +147,18 @@ describe('Theme Architecture (Dual Theme: Dark & Light Mode Architecture)', () =
       expect(layoutContent).toContain(':root[data-theme="light"] #titlebar-theme-toggle .theme-icon-to-dark');
     });
 
-    it('should configure Win8.1 Chrome styled tab-bar and bookmark-bar rules in layout.css', () => {
+    it('should configure light theme tab-bar and bookmark-bar rules in layout.css', () => {
       expect(layoutContent).toContain(':root[data-theme="light"] #bookmark-bar');
       expect(layoutContent).toContain('background-color: var(--bookmark-bar-bg);');
       expect(layoutContent).toContain(':root[data-theme="light"] #tab-container .tab-item');
-      expect(layoutContent).toContain('color: #000000 !important;');
+      expect(layoutContent).toContain('color: #343b58 !important;');
       expect(layoutContent).toContain(':root[data-theme="light"] #tab-container .tab-item.active::after');
+      const lightActiveTabMatch = layoutContent.match(/:root\[data-theme="light"\]\s+#tab-container\s+\.tab-item\.active\s*\{([^}]+)\}/);
+      expect(lightActiveTabMatch).not.toBeNull();
+      expect(lightActiveTabMatch[1]).toContain('background-color: var(--top-bar-bg) !important;');
+      const lightActiveTabAfterMatch = layoutContent.match(/:root\[data-theme="light"\]\s+#tab-container\s+\.tab-item\.active::after\s*\{([^}]+)\}/);
+      expect(lightActiveTabAfterMatch).not.toBeNull();
+      expect(lightActiveTabAfterMatch[1]).toContain('background-color: var(--top-bar-bg) !important;');
       expect(layoutContent).toContain(':root[data-theme="light"] .bookmark-item:hover:not(.selected)');
       expect(layoutContent).toContain('background-color: rgba(0, 0, 0, 0.06) !important;');
       expect(layoutContent).toContain(':root[data-theme="light"] .titlebar #new-tab-btn');
@@ -161,16 +167,22 @@ describe('Theme Architecture (Dual Theme: Dark & Light Mode Architecture)', () =
       expect(variablesContent).toContain('--titlebar-divider-color: rgba(0, 0, 0, 0.25);');
     });
 
-    it('should align light theme search-container and custom-select background (#f5f6f8) with matching radius', () => {
+    it('should align light theme address-bar, search-container, and custom-select with input-bg and border-color', () => {
+      const lightAddressMatch = layoutContent.match(/:root\[data-theme="light"\]\s+#address-bar\s*\{([^}]+)\}/);
+      expect(lightAddressMatch).not.toBeNull();
+      expect(lightAddressMatch[1]).toContain('background: var(--input-bg);');
+      expect(lightAddressMatch[1]).toContain('border: 1px solid var(--border-color);');
+
       const lightSearchMatch = layoutContent.match(/:root\[data-theme="light"\]\s+#search-container\s*\{([^}]+)\}/);
       expect(lightSearchMatch).not.toBeNull();
-      expect(lightSearchMatch[1]).toContain('background: #f5f6f8;');
+      expect(lightSearchMatch[1]).toContain('background: var(--input-bg);');
+      expect(lightSearchMatch[1]).toContain('border: 1px solid var(--border-color);');
       expect(lightSearchMatch[1]).toContain('border-radius: var(--radius-sm);');
       expect(lightSearchMatch[1]).not.toContain('border-radius: 14px;');
 
       const lightSelectMatch = layoutContent.match(/:root\[data-theme="light"\]\s+\.custom-select\s*\{([^}]+)\}/);
       expect(lightSelectMatch).not.toBeNull();
-      expect(lightSelectMatch[1]).toContain('background-color: #f5f6f8;');
+      expect(lightSelectMatch[1]).toContain('background-color: var(--input-bg);');
     });
   });
 

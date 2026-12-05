@@ -134,14 +134,6 @@
   color: var(--text-on-accent);
 }
 
-:root[data-theme="light"] .dialog-btn.primary {
-  background-color: #2b93d1;
-}
-
-:root[data-theme="light"] .dialog-btn.danger {
-  background-color: #d2483b;
-}
-
 .dialog-input:focus {
   outline: none;
   border-color: var(--accent-color);

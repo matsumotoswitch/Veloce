@@ -134,34 +134,33 @@
 }
 
 /* ----------------------------------------------------------------------------
- * Light Theme
- * 階層: タイトルバー/非アクティブタブ (#dfe3e8) < メイン背景 (#eceef1)
- *       < パネル/入力 (#f7f8fa) < ツールバー/アクティブタブ/ダイアログ (#ffffff)
- * 明度差のみに頼らず、境界線 (--border-color) で各領域の輪郭を明確化する。
+ * Light Theme (Tokyo Night Light 系)
+ * 白く飛ばないグレーがかったラベンダー系の面構成と藍色の文字を基本とし、
+ * 明度差のみに頼らず境界線 (--border-color) で各領域の輪郭を明確化する。
  * ---------------------------------------------------------------------------- */
 :root[data-theme="light"] {
   --popup-shadow:
     0 8px 24px rgba(0, 0, 0, 0.16),
     0 2px 6px rgba(0, 0, 0, 0.10);
-  --bg-color: #f3f8fb;
-  --bg-rgb: 243, 248, 251;
-  --panel-bg: #e4eff6;
-  --panel-rgb: 228, 239, 246;
-  --top-bar-bg: #ffffff;
-  --bookmark-bar-bg: #ffffff;
-  --tab-inactive-bg: #a8d8fc;
-  --border-color: #c5e1f0;
-  --border-color-light: #d8edf7;
-  --text-color: #1e2930;
-  --text-rgb: 30, 41, 48;
-  --accent-color: #0288d1;
-  --accent-rgb: 2, 136, 209;
-  --accent-hover: #039be5;
-  --accent-hover-rgb: 3, 155, 229;
-  --modal-bg: #ffffff;
-  --modal-border: rgba(2, 136, 209, 0.16);
-  --danger-red: #c42b1c;
-  --danger-rgb: 196, 43, 28;
+  --bg-color: #e1e2e7;
+  --bg-rgb: 225, 226, 231;
+  --panel-bg: #d5d6db;
+  --panel-rgb: 213, 214, 219;
+  --top-bar-bg: #d5d6db;
+  --bookmark-bar-bg: #d5d6db;
+  --tab-inactive-bg: #c4c8da;
+  --border-color: #b6bbd0;
+  --border-color-light: #ccd0dd;
+  --text-color: #343b58;
+  --text-rgb: 52, 59, 88;
+  --accent-color: #2e7de9;
+  --accent-rgb: 46, 125, 233;
+  --accent-hover: #578ff0;
+  --accent-hover-rgb: 87, 143, 240;
+  --modal-bg: #e1e2e7;
+  --modal-border: rgba(52, 59, 88, 0.25);
+  --danger-red: #c64343;
+  --danger-rgb: 198, 67, 67;
   --accent-hover-translucent: rgba(var(--accent-hover-rgb), 0.16);
   --accent-subtle: rgba(var(--accent-rgb), 0.08);
   --accent-hover-tint: rgba(var(--accent-rgb), 0.06);
@@ -170,39 +169,39 @@
   --danger-red-translucent: rgba(var(--danger-rgb), 0.90);
   --glow-gold: #b8860b;
   --glow-gold-rgb: 184, 134, 11;
-  --color-tag-inpainting: #008ba3;
-  --color-tag-vibe: #9334e6;
-  --color-tag-char-ref: #d56e0c;
-  --color-tag-img2img: #188038;
+  --color-tag-inpainting: #007197;
+  --color-tag-vibe: #7847bd;
+  --color-tag-char-ref: #b15c00;
+  --color-tag-img2img: #387068;
   --modal-shadow: 0 16px 40px rgba(0, 0, 0, 0.18);
-  --titlebar-bg: #b6e0fd;
-  --input-bg: #ffffff;
-  --prompt-bg: #ffffff;
-  --dialog-bg: #ffffff;
-  --viewer-bg: #f0f0f0;
-  --viewer-bg-rgb: 240, 240, 240;
-  --text-light: #000000;
-  --checkerboard-dark: #d5e0e3;
-  --checkerboard-light: #f0f5f7;
-  --palette-default: #5f6368;
+  --titlebar-bg: #b6bbd0;
+  --input-bg: #e9e9ed;
+  --prompt-bg: #e9e9ed;
+  --dialog-bg: #e1e2e7;
+  --viewer-bg: #d5d6db;
+  --viewer-bg-rgb: 213, 214, 219;
+  --text-light: #343b58;
+  --checkerboard-dark: #c4c8da;
+  --checkerboard-light: #e9e9ed;
+  --palette-default: #68709a;
   --titlebar-divider-color: rgba(0, 0, 0, 0.25);
-  --drive-icon-color: #5f6368;
+  --drive-icon-color: #68709a;
   --overlay-rgb: 0, 0, 0;
   --sunken-bg: rgba(0, 0, 0, 0.035);
   --sunken-bg-strong: rgba(0, 0, 0, 0.05);
   --backdrop-bg: rgba(0, 0, 0, 0.25);
   --backdrop-bg-strong: rgba(0, 0, 0, 0.45);
-  --input-focus-bg: #ffffff;
-  --viewer-prompt-bg: rgba(255, 255, 255, 0.75);
+  --input-focus-bg: #e9e9ed;
+  --viewer-prompt-bg: rgba(233, 233, 237, 0.85);
   /* 画像上に重ねるマーカーHUDは画像の明暗に依らず視認できるよう暗色を維持する */
   --marker-hud-bg: rgba(20, 26, 29, 0.85);
 
   /* Standalone Viewer Overlay & Controls Tokens */
-  --viewer-header-gradient: linear-gradient(to bottom, rgba(230, 232, 235, 0.88) 0%, rgba(230, 232, 235, 0.45) 60%, rgba(230, 232, 235, 0) 100%);
+  --viewer-header-gradient: linear-gradient(to bottom, rgba(213, 214, 219, 0.88) 0%, rgba(213, 214, 219, 0.45) 60%, rgba(213, 214, 219, 0) 100%);
   --viewer-title-shadow: 0 1px 2px rgba(255, 255, 255, 0.95), 0 0 6px rgba(255, 255, 255, 0.8);
   --viewer-info-shadow: 0 1px 2px rgba(255, 255, 255, 0.95);
   --viewer-icon-shadow: drop-shadow(0 1px 1px rgba(255, 255, 255, 0.8));
-  --viewer-controls-bg: rgba(255, 255, 255, 0.7);
+  --viewer-controls-bg: rgba(233, 233, 237, 0.75);
   --viewer-controls-color: var(--text-color);
 }
 

@@ -101,7 +101,7 @@
 }
 
 :root[data-theme="light"] #tab-container .tab-item {
-  color: #000000 !important;
+  color: #343b58 !important;
   opacity: 1 !important;
   border-left: 1px solid rgba(0, 0, 0, 0.08) !important;
   border-right: 1px solid rgba(0, 0, 0, 0.08) !important;
@@ -115,7 +115,7 @@
 
 :root[data-theme="light"] #tab-container .tab-item:not(.active):hover {
   background-color: rgba(255, 255, 255, 0.65) !important;
-  color: #000000 !important;
+  color: #343b58 !important;
 }
 
 :root[data-theme="light"] .titlebar #new-tab-btn {
@@ -177,11 +177,11 @@
 }
 
 :root[data-theme="light"] #file-table tbody {
-  background: #ffffff;
+  background: #e1e2e7;
 }
 
 :root[data-theme="light"] #center-bottom {
-  background: #ffffff;
+  background: #e1e2e7;
 }
 
 :root[data-theme="light"] #inspector-section {
@@ -194,23 +194,23 @@
 }
 
 :root[data-theme="light"] #search-container {
-  background: #f5f6f8;
+  background: var(--input-bg);
   border-radius: var(--radius-sm);
-  border: 1px solid var(--border-color-light);
+  border: 1px solid var(--border-color);
 }
 
 :root[data-theme="light"] #address-bar {
-  background: var(--sunken-bg);
+  background: var(--input-bg);
   border-radius: var(--radius-sm);
-  border: 1px solid var(--border-color-light);
+  border: 1px solid var(--border-color);
 }
 
 :root[data-theme="light"] .custom-select {
-  background-color: #f5f6f8;
+  background-color: var(--input-bg);
 }
 
 :root[data-theme="light"] #search-container:focus-within {
-  background: #ffffff;
+  background: #e1e2e7;
   border-color: var(--accent-color);
   box-shadow: 0 0 0 2px var(--accent-focus-ring);
 }
@@ -247,18 +247,18 @@
 }
 
 :root[data-theme="light"] .bookmark-item.selected {
-  background-color: #d0ebf8 !important;
-  color: #0277bd !important;
-  box-shadow: inset 0 0 0 1px rgba(2, 136, 209, 0.35) !important;
+  background-color: #c4c8da !important;
+  color: #2e7de9 !important;
+  box-shadow: inset 0 0 0 1px rgba(var(--accent-rgb), 0.35) !important;
 }
 
 :root[data-theme="light"] #tab-container .tab-item.active {
-  background-color: #ffffff !important;
+  background-color: var(--top-bar-bg) !important;
   color: var(--text-color) !important;
 }
 
 :root[data-theme="light"] #tab-container .tab-item.active::after {
-  background-color: #ffffff !important;
+  background-color: var(--top-bar-bg) !important;
 }
 
 /* --- Chromeスタイル: 選択行スタイル (淡いシアンティント背景 + 左端シアンアクセント線) --- */
