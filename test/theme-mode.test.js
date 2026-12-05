@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import fs from 'fs';
 import path from 'path';
 import { UIManager } from '../src/renderer/renderer-ui.js';
@@ -82,6 +82,52 @@ describe('Theme Architecture (Dual Theme: Dark & Light Mode Architecture)', () =
         ui.applyTheme();
       }).not.toThrow();
     });
+
+    it('should toggle theme-switching class synchronously around data-theme change with forced reflow', () => {
+      const ui = new UIManager(appState);
+      const root = document.documentElement;
+      const events = [];
+      const origAdd = root.classList.add.bind(root.classList);
+      const origRemove = root.classList.remove.bind(root.classList);
+      const addSpy = vi.spyOn(root.classList, 'add').mockImplementation((...args) => {
+        events.push(`add:${args.join(',')}:theme=${root.getAttribute('data-theme')}`);
+        return origAdd(...args);
+      });
+      const removeSpy = vi.spyOn(root.classList, 'remove').mockImplementation((...args) => {
+        events.push(`remove:${args.join(',')}:theme=${root.getAttribute('data-theme')}`);
+        return origRemove(...args);
+      });
+      Object.defineProperty(root, 'offsetHeight', {
+        configurable: true,
+        get() {
+          events.push(`reflow:switching=${root.classList.contains('theme-switching')}:theme=${root.getAttribute('data-theme')}`);
+          return 0;
+        }
+      });
+
+      try {
+        ui.applyTheme('light');
+        expect(events).toEqual([
+          'add:theme-switching:theme=null',
+          'reflow:switching=true:theme=light',
+          'remove:theme-switching:theme=light'
+        ]);
+        expect(root.classList.contains('theme-switching')).toBe(false);
+
+        events.length = 0;
+        ui.applyTheme('dark');
+        expect(events).toEqual([
+          'add:theme-switching:theme=light',
+          'reflow:switching=true:theme=null',
+          'remove:theme-switching:theme=null'
+        ]);
+        expect(root.classList.contains('theme-switching')).toBe(false);
+      } finally {
+        addSpy.mockRestore();
+        removeSpy.mockRestore();
+        delete root.offsetHeight;
+      }
+    });
   });
 
   describe('Viewer Theme Handling (Independent Viewer Window)', () => {
@@ -92,13 +138,68 @@ describe('Theme Architecture (Dual Theme: Dark & Light Mode Architecture)', () =
       applyViewerTheme('dark');
       expect(document.documentElement.getAttribute('data-theme')).toBeNull();
     });
+
+    it('should toggle theme-switching class synchronously with forced reflow in applyViewerTheme', () => {
+      const root = document.documentElement;
+      const events = [];
+      const origAdd = root.classList.add.bind(root.classList);
+      const origRemove = root.classList.remove.bind(root.classList);
+      const addSpy = vi.spyOn(root.classList, 'add').mockImplementation((...args) => {
+        events.push(`add:${args.join(',')}:theme=${root.getAttribute('data-theme')}`);
+        return origAdd(...args);
+      });
+      const removeSpy = vi.spyOn(root.classList, 'remove').mockImplementation((...args) => {
+        events.push(`remove:${args.join(',')}:theme=${root.getAttribute('data-theme')}`);
+        return origRemove(...args);
+      });
+      Object.defineProperty(root, 'offsetHeight', {
+        configurable: true,
+        get() {
+          events.push(`reflow:switching=${root.classList.contains('theme-switching')}:theme=${root.getAttribute('data-theme')}`);
+          return 0;
+        }
+      });
+
+      try {
+        applyViewerTheme('light');
+        expect(events).toEqual([
+          'add:theme-switching:theme=null',
+          'reflow:switching=true:theme=light',
+          'remove:theme-switching:theme=light'
+        ]);
+        expect(root.classList.contains('theme-switching')).toBe(false);
+
+        events.length = 0;
+        applyViewerTheme('dark');
+        expect(events).toEqual([
+          'add:theme-switching:theme=light',
+          'reflow:switching=true:theme=null',
+          'remove:theme-switching:theme=null'
+        ]);
+        expect(root.classList.contains('theme-switching')).toBe(false);
+      } finally {
+        addSpy.mockRestore();
+        removeSpy.mockRestore();
+        delete root.offsetHeight;
+      }
+    });
   });
 
   describe('CSS Theme Selectors & Tokens Integrity', () => {
+    const baseCssPath = path.resolve(__dirname, '../src/common/css/base.css');
+    const baseContent = fs.readFileSync(baseCssPath, 'utf-8');
     const variablesCssPath = path.resolve(__dirname, '../src/common/css/variables.css');
     const variablesContent = fs.readFileSync(variablesCssPath, 'utf-8');
     const layoutCssPath = path.resolve(__dirname, '../src/renderer/css/layout.css');
     const layoutContent = fs.readFileSync(layoutCssPath, 'utf-8');
+
+    it('should disable transitions globally during theme-switching in base.css', () => {
+      const switchingRuleMatch = baseContent.match(
+        /html\.theme-switching\s+\*,\s*[\r\n]+html\.theme-switching\s+\*::before,\s*[\r\n]+html\.theme-switching\s+\*::after\s*\{([^}]+)\}/
+      );
+      expect(switchingRuleMatch).not.toBeNull();
+      expect(switchingRuleMatch[1]).toMatch(/transition:\s*none\s*!important;/);
+    });
 
     it('should define light theme overrides block in variables.css with Tokyo Night Light tokens', () => {
       const lightBlockMatch = variablesContent.match(/:root\[data-theme="light"\]\s*\{([^}]+)\}/);

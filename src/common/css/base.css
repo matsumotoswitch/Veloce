@@ -161,3 +161,10 @@ textarea {
 #search-bar:focus-visible {
   box-shadow: none;
 }
+
+/* テーマ切り替え中はトランジションを止める（色の追随遅れによるちらつき防止） */
+html.theme-switching *,
+html.theme-switching *::before,
+html.theme-switching *::after {
+  transition: none !important;
+}

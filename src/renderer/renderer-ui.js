@@ -2303,15 +2303,21 @@ class UIManager {
    * アプリケーション全体のテーマを適用します。
    * 'light' の場合は <html> に data-theme="light" を付与し、
    * 'dark' または未指定の場合は属性を削除して規定のダークモードを維持します。
+   * 切り替え瞬間のみ theme-switching クラスでトランジションを停止し、
+   * 同期レイアウト再計算で新しい配色を確定してからクラスを外すことで色の追随遅れを防ぎます。
    * @param {'dark'|'light'} [theme='dark'] - 適用するテーマ
    */
   applyTheme(theme) {
+    const root = document.documentElement;
+    root.classList.add('theme-switching');
     const isLight = theme === 'light';
     if (isLight) {
-      document.documentElement.setAttribute('data-theme', 'light');
+      root.setAttribute('data-theme', 'light');
     } else {
-      document.documentElement.removeAttribute('data-theme');
+      root.removeAttribute('data-theme');
     }
+    void root.offsetHeight; // トランジション無効のまま新しい色を確定させる
+    root.classList.remove('theme-switching');
     if (this.state) {
       this.state.theme = isLight ? 'light' : 'dark';
     }

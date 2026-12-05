@@ -69,14 +69,20 @@ blockDevtoolsShortcuts();
  * ビューアー全体のテーマを適用します。
  * 'light' の場合は <html> に data-theme="light" を付与し、
  * 'dark' または未指定の場合は属性を削除して規定のダークモードを維持します。
+ * 背面ウィンドウでも後片付けが止まらないよう requestAnimationFrame は使わず、
+ * theme-switching クラス付与と同期レイアウト再計算でトランジションを無効化します。
  * @param {'dark'|'light'} [theme='dark']
  */
 export function applyViewerTheme(theme) {
+  const root = document.documentElement;
+  root.classList.add('theme-switching');
   if (theme === 'light') {
-    document.documentElement.setAttribute('data-theme', 'light');
+    root.setAttribute('data-theme', 'light');
   } else {
-    document.documentElement.removeAttribute('data-theme');
+    root.removeAttribute('data-theme');
   }
+  void root.offsetHeight; // トランジション無効のまま新しい色を確定させる
+  root.classList.remove('theme-switching');
 }
 
 // 起動時に同期的にテーマ属性を確定させ、初回描画時のスタイル再計算を防止する
