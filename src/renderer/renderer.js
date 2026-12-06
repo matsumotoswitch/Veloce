@@ -2665,6 +2665,16 @@ window.addEventListener('DOMContentLoaded', async () => {
       const nextTheme = currentIsLight ? 'dark' : 'light';
       uiManager.applyTheme(nextTheme);
       setSetting('theme', nextTheme);
+      if (window.veloceAPI && typeof window.veloceAPI.emitThemeChanged === 'function') {
+        window.veloceAPI.emitThemeChanged(nextTheme);
+      } else {
+        const emit = (window.__TAURI__ && window.__TAURI__.event && window.__TAURI__.event.emit)
+          || (window.__TAURI__ && window.__TAURI__.tauri && window.__TAURI__.tauri.emit)
+          || (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.emit);
+        if (typeof emit === 'function') {
+          Promise.resolve(emit('theme-changed', { theme: nextTheme })).catch(() => {});
+        }
+      }
     });
   }
 

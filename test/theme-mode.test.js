@@ -3,7 +3,11 @@ import fs from 'fs';
 import path from 'path';
 import { UIManager } from '../src/renderer/renderer-ui.js';
 import { appState } from '../src/renderer/renderer-state.js';
-import { applyViewerTheme } from '../src/viewer/viewer.js';
+import {
+  applyViewerTheme,
+  handleThemeChangedEvent,
+  syncViewerThemeFromStorage
+} from '../src/viewer/viewer.js';
 
 describe('Theme Architecture (Dual Theme: Dark & Light Mode Architecture)', () => {
   beforeEach(() => {
@@ -506,6 +510,143 @@ describe('Theme Architecture (Dual Theme: Dark & Light Mode Architecture)', () =
       expect(viewerContent).toContain('var(--viewer-controls-bg)');
       expect(viewerContent).toContain('var(--viewer-controls-color)');
       expect(viewerContent).not.toContain(':root[data-theme="light"]');
+    });
+  });
+
+  describe('Viewer Theme Follow Synchronization (Tauri Event & Focus Fallback)', () => {
+    it('should emit Tauri theme-changed event via preload.js and wire it after setSetting in renderer.js', async () => {
+      const emitMock = vi.fn().mockResolvedValue(undefined);
+      const origTauri = window.__TAURI__;
+      const origVeloceAPI = window.veloceAPI;
+
+      try {
+        window.__TAURI__ = {
+          invoke: vi.fn(),
+          convertFileSrc: vi.fn((p) => p),
+          event: {
+            listen: vi.fn(),
+            emit: emitMock
+          },
+          window: {
+            appWindow: {}
+          }
+        };
+
+        const preloadPath = path.resolve(__dirname, '../src/common/preload.js');
+        const preloadCode = fs.readFileSync(preloadPath, 'utf-8');
+        new Function(preloadCode)();
+
+        expect(typeof window.veloceAPI.emitThemeChanged).toBe('function');
+        await window.veloceAPI.emitThemeChanged('light');
+        await window.veloceAPI.emitThemeChanged('dark');
+
+        expect(emitMock).toHaveBeenNthCalledWith(1, 'theme-changed', { theme: 'light' });
+        expect(emitMock).toHaveBeenNthCalledWith(2, 'theme-changed', { theme: 'dark' });
+      } finally {
+        window.__TAURI__ = origTauri;
+        window.veloceAPI = origVeloceAPI;
+      }
+
+      // renderer.js で setSetting('theme', nextTheme) の直後に theme-changed が発信されること
+      const rendererPath = path.resolve(__dirname, '../src/renderer/renderer.js');
+      const rendererCode = fs.readFileSync(rendererPath, 'utf-8');
+      expect(rendererCode).toMatch(
+        /setSetting\('theme',\s*nextTheme\);[\s\S]*?(?:emitThemeChanged\(nextTheme\)|emit\('theme-changed',\s*\{\s*theme:\s*nextTheme\s*\}\))/
+      );
+    });
+
+    it('should apply viewer theme when receiving Tauri theme-changed event', async () => {
+      // 直接ハンドラ呼び出しでの切替確認
+      handleThemeChangedEvent({ payload: { theme: 'light' } });
+      expect(document.documentElement.getAttribute('data-theme')).toBe('light');
+
+      handleThemeChangedEvent({ payload: { theme: 'dark' } });
+      expect(document.documentElement.getAttribute('data-theme')).toBeNull();
+
+      // DOMContentLoaded 時に listen('theme-changed', ...) が登録され、コールバックで適用されること
+      const listeners = new Map();
+      const origTauri = window.__TAURI__;
+      const origVeloceAPI = window.veloceAPI;
+      try {
+        window.__TAURI__ = {
+          event: {
+            listen: vi.fn((eventName, cb) => {
+              listeners.set(eventName, cb);
+              return Promise.resolve(() => {});
+            })
+          }
+        };
+        window.veloceAPI = {
+          convertFileSrc: (p) => `asset://localhost/${encodeURIComponent(p)}`,
+          showWindow: vi.fn().mockResolvedValue(true),
+          isViewerMaximized: vi.fn().mockResolvedValue(false),
+          getAllRatings: vi.fn().mockResolvedValue({}),
+          getViewerImage: vi.fn().mockResolvedValue(null),
+          getVideoServerPort: vi.fn().mockResolvedValue(1234),
+          getVideoServerToken: vi.fn().mockResolvedValue('test'),
+          notifyViewerPoolReady: vi.fn().mockResolvedValue(undefined)
+        };
+        window.dispatchEvent(new Event('DOMContentLoaded'));
+        await new Promise((resolve) => setTimeout(resolve, 20));
+
+        expect(listeners.has('theme-changed')).toBe(true);
+        listeners.get('theme-changed')({ payload: { theme: 'light' } });
+        expect(document.documentElement.getAttribute('data-theme')).toBe('light');
+
+        listeners.get('theme-changed')({ payload: { theme: 'dark' } });
+        expect(document.documentElement.getAttribute('data-theme')).toBeNull();
+      } finally {
+        window.__TAURI__ = origTauri;
+        window.veloceAPI = origVeloceAPI;
+      }
+    });
+
+    it('should re-apply stored theme from SettingsStore on window focus and visibilitychange (visible)', () => {
+      const origSettingsStore = window.SettingsStore;
+      let storedTheme = 'light';
+      const origVisibilityDescriptor = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+
+      try {
+        window.SettingsStore = {
+          getItem: vi.fn((key) => (key === 'theme' ? storedTheme : null))
+        };
+
+        // 初期ダーク状態で focus イベント発火 -> SettingsStore の 'light' が適用される
+        applyViewerTheme('dark');
+        expect(document.documentElement.getAttribute('data-theme')).toBeNull();
+
+        window.dispatchEvent(new Event('focus'));
+        expect(document.documentElement.getAttribute('data-theme')).toBe('light');
+
+        // hidden 状態の visibilitychange では再適用されない
+        storedTheme = 'dark';
+        Object.defineProperty(document, 'visibilityState', {
+          configurable: true,
+          get: () => 'hidden'
+        });
+        document.dispatchEvent(new Event('visibilitychange'));
+        expect(document.documentElement.getAttribute('data-theme')).toBe('light');
+
+        // visible 状態の visibilitychange で 'dark' が再適用される
+        Object.defineProperty(document, 'visibilityState', {
+          configurable: true,
+          get: () => 'visible'
+        });
+        document.dispatchEvent(new Event('visibilitychange'));
+        expect(document.documentElement.getAttribute('data-theme')).toBeNull();
+
+        // syncViewerThemeFromStorage 単体でも保存済みテーマを返すこと
+        storedTheme = 'light';
+        expect(syncViewerThemeFromStorage()).toBe('light');
+        expect(document.documentElement.getAttribute('data-theme')).toBe('light');
+      } finally {
+        window.SettingsStore = origSettingsStore;
+        if (origVisibilityDescriptor) {
+          Object.defineProperty(document, 'visibilityState', origVisibilityDescriptor);
+        } else {
+          delete document.visibilityState;
+        }
+      }
     });
   });
 });

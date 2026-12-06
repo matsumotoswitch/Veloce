@@ -85,6 +85,37 @@ export function applyViewerTheme(theme) {
   root.classList.remove('theme-switching');
 }
 
+/**
+ * SettingsStore（フォールバック時は localStorage）から現在保存されているテーマ設定を取得します。
+ * @returns {'dark'|'light'}
+ */
+export function readStoredViewerTheme() {
+  const raw = (typeof window !== 'undefined' && window.SettingsStore && typeof window.SettingsStore.getItem === 'function')
+    ? window.SettingsStore.getItem('theme')
+    : (typeof localStorage !== 'undefined' ? localStorage.getItem('theme') : null);
+  return raw === 'light' ? 'light' : 'dark';
+}
+
+/**
+ * 保存済みのテーマ設定を読み直してビューアーへ適用します。
+ * ウィンドウのフォーカス取得時や再表示時にテーマ同期の取りこぼしを防ぐための安全網として使用します。
+ * @returns {'dark'|'light'}
+ */
+export function syncViewerThemeFromStorage() {
+  const theme = readStoredViewerTheme();
+  applyViewerTheme(theme);
+  return theme;
+}
+
+/**
+ * Tauri の `theme-changed` イベントを受信した際にペイロードのテーマをビューアーへ適用します。
+ * @param {{ payload?: { theme?: string } } | null | undefined} event
+ */
+export function handleThemeChangedEvent(event) {
+  const nextTheme = event && event.payload && event.payload.theme === 'light' ? 'light' : 'dark';
+  applyViewerTheme(nextTheme);
+}
+
 // 起動時に同期的にテーマ属性を確定させ、初回描画時のスタイル再計算を防止する
 const initialViewerTheme = (typeof window !== 'undefined' && window.SettingsStore
   ? window.SettingsStore.getItem('theme')
@@ -113,11 +144,19 @@ const CONFIG = {
 
 
 window.addEventListener('focus', () => {
+  // 別ウィンドウでテーマが切り替えられた際にイベントを取りこぼしていても、フォーカス時点で最新テーマへ同期する
+  syncViewerThemeFromStorage();
   // <video> / <audio> 要素の内部操作（再生・一時停止等）がウィンドウ focus を誘発するケースがある。
   // これを「フォーカス目的クリック」と誤判定して ignoreNextClick を立てないよう、
   // activeElement が VIDEO または AUDIO の場合は lastFocusTime を更新しない。
   if (document.activeElement && (document.activeElement.tagName === 'VIDEO' || document.activeElement.tagName === 'AUDIO')) return;
   viewerState.lastFocusTime = Date.now();
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') {
+    syncViewerThemeFromStorage();
+  }
 });
 
 let currentViewerImg = document.getElementById('viewer-img');
@@ -490,6 +529,7 @@ window.addEventListener('DOMContentLoaded', async () => {
           clearPreloadCache();
           await loadImage();
         }),
+        listen('theme-changed', handleThemeChangedEvent),
       ]);
     }
 

@@ -1,6 +1,7 @@
 const invoke = window.__TAURI__.invoke || (window.__TAURI__.tauri && window.__TAURI__.tauri.invoke) || (window.__TAURI__.core && window.__TAURI__.core.invoke);
 const convertFileSrc = window.__TAURI__.convertFileSrc || (window.__TAURI__.tauri && window.__TAURI__.tauri.convertFileSrc) || (window.__TAURI__.core && window.__TAURI__.core.convertFileSrc);
 const listen = (window.__TAURI__.event && window.__TAURI__.event.listen) || (window.__TAURI__.tauri && window.__TAURI__.tauri.listen) || (window.__TAURI__.core && window.__TAURI__.core.listen);
+const emit = (window.__TAURI__.event && window.__TAURI__.event.emit) || (window.__TAURI__.tauri && window.__TAURI__.tauri.emit) || (window.__TAURI__.core && window.__TAURI__.core.emit);
 const tauriWindow = window.__TAURI__.window || {};
 const appWindow = tauriWindow.appWindow || (tauriWindow.getCurrentWindow ? tauriWindow.getCurrentWindow() : null);
 const { LogicalSize, LogicalPosition } = tauriWindow;
@@ -117,6 +118,7 @@ window.veloceAPI = {
   onSmartFolderPurged: (callback) => listen('smart-folder-purged', () => callback()),
   onRatingsLoaded: (callback) => listen('ratings-loaded', (event) => callback(event.payload)),
   onMetadataBatchUpdated: (callback) => listen('metadata-batch-updated', (event) => callback(event.payload)),
+  emitThemeChanged: (theme) => (typeof emit === 'function' ? Promise.resolve(emit('theme-changed', { theme })).catch(() => {}) : Promise.resolve()),
   /**
    * Rust側でソート・検索を実行し、フィルタリング後の件数とパス一覧を返す
    */
