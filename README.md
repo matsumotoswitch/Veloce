@@ -31,43 +31,7 @@ Veloceはインストール不要のアプリケーションです。動作環�
 詳しい操作方法は[操作説明書](docs/manual.md)を参照してください。アプリ起動中に `F1`（または `H`）キーを押すと、ショートカット一覧のヘルプも表示できます。
 
 ## 開発環境とビルド方法 / Development & Build
-<details>
-<summary>ビルド・開発手順を表示する（開発者向け・クリックで展開）</summary>
-
-### 1. 前提条件 / Prerequisites
-開発およびビルドには、**Node.js** と **Rust (Cargo)** 環境があらかじめセットアップされている必要があります。
-
-### 2. セットアップ / Setup
-```bash
-# リポジトリのクローン
-git clone https://github.com/matsumotoswitch/Veloce.git
-cd Veloce
-
-# 依存パッケージのインストール
-npm install
-```
-
-### 3.1. 開発モードでの起動 / Development
-```bash
-# npx 経由での起動
-npx tauri dev
-
-# または npm スクリプト経由での起動
-npm run tauri dev
-```
-
-### 3.2. リリースビルドの生成 / Production Build
-```bash
-# npx 経由でのビルド
-npx tauri build
-
-# または npm スクリプト経由でのビルド
-npm run tauri build
-```
-ビルドが成功すると、`src-tauri/target/release/` 配下に最適化されたスタンドアロンな実行ファイル（`veloce.exe` 等）が生成されます。
-※VS Code を使用している場合、`upx.exe` を使用してビルドバイナリを自動圧縮するビルドタスク（`.vscode/tasks.json`）が用意されています。
-
-</details>
+ビルド手順は[ビルド方法](docs/build.md)を参照してください。
 
 ## 開発チームと方針 / Development Team & Policy
 **【開発チーム構成】**
