@@ -1225,6 +1225,18 @@ class UIManager {
       root.setAttribute('data-left-top-collapsed', 'true');
     }
 
+    const lBottomVisible = this.state.layout.leftBottomVisible !== false;
+    const lBottomHeightVal = Number.isFinite(this.state.layout.leftBottomHeight)
+      ? this.state.layout.leftBottomHeight
+      : 180;
+    const lBottomHeight = lBottomVisible ? `${lBottomHeightVal}px` : '0px';
+    root.style.setProperty('--left-bottom-height', lBottomHeight);
+    if (lBottomVisible) {
+      root.removeAttribute('data-left-bottom-collapsed');
+    } else {
+      root.setAttribute('data-left-bottom-collapsed', 'true');
+    }
+
     const rTopHeight = this.state.layout.rightTopVisible ? `${this.state.layout.rightTopHeight}px` : '0px';
     root.style.setProperty('--right-top-height', rTopHeight);
   }

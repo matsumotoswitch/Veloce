@@ -15,6 +15,7 @@ export const resizingState = {
   right: false,
   center: false,
   leftTop: false,
+  leftBottom: false,
   rightTop: false
 };
 
@@ -26,13 +27,14 @@ let resizerRafId = null;
  * @param {string} type
  */
 export function createResizerToggle(resizer, type) {
-  const isHorizontal = type === 'center' || type === 'leftTop' || type === 'rightTop';
+  const isHorizontal = type === 'center' || type === 'leftTop' || type === 'leftBottom' || type === 'rightTop';
   const btn = document.createElement('div');
   btn.className = `resizer-toggle ${isHorizontal ? 'resizer-toggle-horizontal' : 'resizer-toggle-vertical'}`;
 
   let openIcon;
   if (type === 'left') openIcon = UIManager.ICONS.CHEVRON_LEFT;
   else if (type === 'right') openIcon = UIManager.ICONS.CHEVRON_RIGHT;
+  else if (type === 'leftBottom') openIcon = UIManager.ICONS.CHEVRON_DOWN;
   else openIcon = UIManager.ICONS.CHEVRON_UP;
 
   btn.innerHTML = openIcon;
@@ -40,6 +42,7 @@ export function createResizerToggle(resizer, type) {
   if (type === 'left') isVisible = layoutState.leftVisible;
   else if (type === 'right') isVisible = layoutState.rightVisible;
   else if (type === 'leftTop') isVisible = layoutState.leftTopVisible;
+  else if (type === 'leftBottom') isVisible = layoutState.leftBottomVisible !== false;
   else if (type === 'center') isVisible = !document.documentElement.getAttribute('data-center-collapsed');
 
   if (!isVisible) {
@@ -96,6 +99,27 @@ export function createResizerToggle(resizer, type) {
         setSetting('leftTopVisible', 'false');
         btn.classList.add('expanded');
       }
+    } else if (type === 'leftBottom') {
+      const root = document.documentElement;
+      const isCollapsed = root.style.getPropertyValue('--left-bottom-height') === '0px';
+      if (isCollapsed) {
+        const restoreHeight = getSetting('prevLeftBottomHeight') || '180px';
+        root.style.setProperty('--left-bottom-height', restoreHeight);
+        root.removeAttribute('data-left-bottom-collapsed');
+        setSetting('leftBottomHeight', restoreHeight);
+        layoutState.leftBottomVisible = true;
+        setSetting('leftBottomVisible', 'true');
+        btn.classList.remove('expanded');
+      } else {
+        const currentHeight = root.style.getPropertyValue('--left-bottom-height') || '180px';
+        setSetting('prevLeftBottomHeight', currentHeight);
+        root.style.setProperty('--left-bottom-height', '0px');
+        root.setAttribute('data-left-bottom-collapsed', 'true');
+        setSetting('leftBottomHeight', '0px');
+        layoutState.leftBottomVisible = false;
+        setSetting('leftBottomVisible', 'false');
+        btn.classList.add('expanded');
+      }
     } else if (type === 'rightTop') {
       const root = document.documentElement;
       const isCollapsed = root.style.getPropertyValue('--right-top-height') === '0px';
@@ -145,7 +169,7 @@ export function setupResizer(resizer, type, cursor) {
  */
 export function initResizerGlobalEvents() {
   window.addEventListener('mousemove', (e) => {
-    if (!resizingState.left && !resizingState.right && !resizingState.center && !resizingState.leftTop && !resizingState.rightTop) return;
+    if (!resizingState.left && !resizingState.right && !resizingState.center && !resizingState.leftTop && !resizingState.leftBottom && !resizingState.rightTop) return;
 
     if (resizerRafId) cancelAnimationFrame(resizerRafId);
     resizerRafId = requestAnimationFrame(() => {
@@ -250,6 +274,38 @@ export function initResizerGlobalEvents() {
             btn.classList.remove('expanded');
           }
         }
+      } else if (resizingState.leftBottom) {
+        const leftPane = document.getElementById('left-pane');
+        const rect = leftPane ? leftPane.getBoundingClientRect() : { top: 0, bottom: window.innerHeight, height: window.innerHeight };
+        let newHeight = rect.bottom - e.clientY;
+
+        if (newHeight < 30) {
+          const root = document.documentElement;
+          if (root.style.getPropertyValue('--left-bottom-height') !== '0px') {
+            const currentHeight = root.style.getPropertyValue('--left-bottom-height') || '180px';
+            setSetting('prevLeftBottomHeight', currentHeight);
+            root.style.setProperty('--left-bottom-height', '0px');
+            root.setAttribute('data-left-bottom-collapsed', 'true');
+            setSetting('leftBottomHeight', '0px');
+            layoutState.leftBottomVisible = false;
+            setSetting('leftBottomVisible', 'false');
+            const btn = document.getElementById('resizer-left-bottom')?.querySelector('.resizer-toggle');
+            if (btn) btn.classList.add('expanded');
+          }
+        } else {
+          newHeight = Math.max(30, Math.min(newHeight, rect.height - 60));
+          const root = document.documentElement;
+          root.style.setProperty('--left-bottom-height', `${newHeight}px`);
+          root.removeAttribute('data-left-bottom-collapsed');
+          layoutState.leftBottomHeight = newHeight;
+          layoutState.leftBottomVisible = true;
+          setSetting('leftBottomVisible', 'true');
+
+          const btn = document.getElementById('resizer-left-bottom')?.querySelector('.resizer-toggle');
+          if (btn && btn.classList.contains('expanded')) {
+            btn.classList.remove('expanded');
+          }
+        }
       } else if (resizingState.rightTop) {
         const rightPane = document.getElementById('right-pane');
         const rect = rightPane ? rightPane.getBoundingClientRect() : { top: 0, height: window.innerHeight };
@@ -317,6 +373,17 @@ export function initResizerGlobalEvents() {
       const el = document.getElementById('resizer-left-pane');
       if (el) el.classList.remove('resizing');
     }
+    if (resizingState.leftBottom) {
+      const curLeftBottomH = document.documentElement.style.getPropertyValue('--left-bottom-height');
+      setSetting('leftBottomHeight', curLeftBottomH);
+      if (curLeftBottomH && curLeftBottomH !== '0px') {
+        setSetting('prevLeftBottomHeight', curLeftBottomH);
+      }
+      setSetting('leftBottomVisible', layoutState.leftBottomVisible);
+      resizingState.leftBottom = false;
+      const el = document.getElementById('resizer-left-bottom');
+      if (el) el.classList.remove('resizing');
+    }
     if (resizingState.rightTop) {
       const curRightTopH = document.documentElement.style.getPropertyValue('--right-top-height');
       setSetting('rightTopHeight', curRightTopH);
@@ -341,6 +408,7 @@ export function initResizers() {
   setupResizer(uiManager.elements.resizerRight, 'right', 'col-resize');
   setupResizer(uiManager.elements.resizerCenter, 'center', 'row-resize');
   setupResizer(document.getElementById('resizer-left-pane'), 'leftTop', 'row-resize');
+  setupResizer(document.getElementById('resizer-left-bottom'), 'leftBottom', 'row-resize');
   setupResizer(document.getElementById('resizer-right-pane'), 'rightTop', 'row-resize');
   initResizerGlobalEvents();
 }
@@ -380,6 +448,16 @@ export function updateResizerToggleStates() {
       document.documentElement.style.getPropertyValue('--left-top-height') === '0px';
     if (isLeftTopCollapsed) leftTopBtn.classList.add('expanded');
     else leftTopBtn.classList.remove('expanded');
+  }
+
+  // 左ペイン下部（タグ頻度）
+  const leftBottomBtn = document.getElementById('resizer-left-bottom')?.querySelector('.resizer-toggle');
+  if (leftBottomBtn) {
+    const isLeftBottomCollapsed = document.documentElement.getAttribute('data-left-bottom-collapsed') === 'true' ||
+      layoutState.leftBottomVisible === false ||
+      document.documentElement.style.getPropertyValue('--left-bottom-height') === '0px';
+    if (isLeftBottomCollapsed) leftBottomBtn.classList.add('expanded');
+    else leftBottomBtn.classList.remove('expanded');
   }
 
   // 右ペイン上部

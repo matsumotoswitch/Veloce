@@ -19,9 +19,11 @@ describe('Renderer Resizer Controller (renderer-resizer.js)', () => {
       leftVisible: true,
       rightVisible: true,
       leftTopVisible: true,
+      leftBottomVisible: true,
       leftWidth: 250,
       rightWidth: 300,
       leftTopHeight: 150,
+      leftBottomHeight: 180,
       rightTopHeight: 200
     };
 
@@ -32,6 +34,7 @@ describe('Renderer Resizer Controller (renderer-resizer.js)', () => {
 
     document.body.innerHTML = `
       <div id="resizer-left-pane"></div>
+      <div id="resizer-left-bottom"></div>
       <div id="resizer-right-pane"></div>
       <div id="center-pane" style="height: 500px;"></div>
       <div id="left-pane" style="height: 500px;"></div>
@@ -234,6 +237,27 @@ describe('Renderer Resizer Controller (renderer-resizer.js)', () => {
   describe('initResizers', () => {
     it('should initialize all resizers without throwing error', () => {
       expect(() => initResizers()).not.toThrow();
+    });
+
+    it('should toggle leftBottom collapsed state and --left-bottom-height on click', () => {
+      const resizer = document.getElementById('resizer-left-bottom');
+      document.documentElement.style.setProperty('--left-bottom-height', '180px');
+      document.documentElement.removeAttribute('data-left-bottom-collapsed');
+
+      createResizerToggle(resizer, 'leftBottom');
+      const btn = resizer.querySelector('.resizer-toggle');
+      expect(btn).not.toBeNull();
+      expect(btn.classList.contains('resizer-toggle-horizontal')).toBe(true);
+
+      btn.click();
+      expect(document.documentElement.style.getPropertyValue('--left-bottom-height')).toBe('0px');
+      expect(document.documentElement.getAttribute('data-left-bottom-collapsed')).toBe('true');
+      expect(btn.classList.contains('expanded')).toBe(true);
+
+      btn.click();
+      expect(document.documentElement.style.getPropertyValue('--left-bottom-height')).toBe('180px');
+      expect(document.documentElement.getAttribute('data-left-bottom-collapsed')).toBeNull();
+      expect(btn.classList.contains('expanded')).toBe(false);
     });
   });
 });

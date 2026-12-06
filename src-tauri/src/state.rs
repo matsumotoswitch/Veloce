@@ -36,6 +36,8 @@ pub struct AppState {
     pub viewer_pool_spawned: AtomicBool,
     /// 表示中スマートフォルダの検索用テキスト（prompt / negative_prompt / source / unified_search_text）充填済みフラグ
     pub smart_search_hydrated: AtomicBool,
+    /// hash_key 単位で抽出したファイル別ユニークタグ配列のメモリ内キャッシュ（タグ頻度集計の高速化用）
+    pub tag_cache: RwLock<FastHashMap<String, Arc<Vec<String>>>>,
     pub db_conn: r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>,
     pub settings_db_conn: r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>,
     pub settings_db_existed: Mutex<bool>,
@@ -77,6 +79,7 @@ impl AppState {
             viewer_pool_ready: AtomicBool::new(false),
             viewer_pool_spawned: AtomicBool::new(false),
             smart_search_hydrated: AtomicBool::new(false),
+            tag_cache: RwLock::new(FastHashMap::default()),
             db_conn,
             settings_db_conn,
             settings_db_existed: Mutex::new(settings_db_existed),

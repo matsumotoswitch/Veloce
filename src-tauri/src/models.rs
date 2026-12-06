@@ -252,6 +252,14 @@ pub enum DbMsg {
     },
 }
 
+/// タグ頻度パネル向けの集計エントリ（タグ名と該当ファイル件数）
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TagFrequencyItem {
+    pub tag: String,
+    pub count: usize,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

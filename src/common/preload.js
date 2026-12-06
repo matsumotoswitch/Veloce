@@ -161,6 +161,12 @@ window.veloceAPI = {
    */
   getFileIndexByPath: (path) => invoke('get_file_index_by_path', { path }),
   getFilesByIndices: (indices) => invoke('get_files_by_indices', { indices }),
+  /**
+   * 現在表示中の結果集合（アクティブタブのフォルダ＋現在の検索・レーティング条件）に含まれる
+   * タグごとのファイル件数一覧を頻度降順で取得します。
+   * @returns {Promise<Array<{tag: string, count: number}>>}
+   */
+  getTagFrequencies: () => invoke('get_tag_frequencies'),
   getVideoThumbnail: (path) => invoke('get_video_thumbnail', { path }),
   /**
    * メタデータの読み込み結果をRust側のSource of Truthに反映する

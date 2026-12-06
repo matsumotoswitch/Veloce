@@ -269,13 +269,25 @@ pub(crate) fn notify_files_batch_inner(
             let current_epoch = crate::current_metadata_bg_epoch();
             let target_dir = state.current_dir.read().clone();
             tauri::async_runtime::spawn(async move {
-                tokio::task::spawn_blocking(move || {
+                let app_for_emit = app_clone.clone();
+                let processed = tokio::task::spawn_blocking(move || {
                     if let Some(state) = app_clone.try_state::<AppState>() {
-                        process_unloaded_metadata_batch(&state, unparsed_paths, current_epoch, &target_dir);
+                        process_unloaded_metadata_batch(&state, unparsed_paths, current_epoch, &target_dir)
+                    } else {
+                        0
                     }
                 })
                 .await
-                .ok();
+                .unwrap_or(0);
+                if processed > 0 {
+                    let _ = app_for_emit.emit_all(
+                        "metadata-batch-updated",
+                        crate::models::MetadataBatchUpdatedPayload {
+                            processed,
+                            total: processed,
+                        },
+                    );
+                }
             });
         }
     }

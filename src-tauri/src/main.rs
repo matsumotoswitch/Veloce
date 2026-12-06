@@ -2370,6 +2370,244 @@ fn get_files_by_indices(
     Ok(files)
 }
 
+/// A1111 形式の生パラメータ文字列からポジティブプロンプト部分のみを切り出す。
+/// `Steps:` と `Sampler:` を両方含む場合のみ、`Negative prompt:` または `Steps:` 以降を除外する。
+pub(crate) fn strip_a1111_non_positive_sections(prompt: &str) -> &str {
+    if prompt.contains("Steps:") && prompt.contains("Sampler:") {
+        if let Some(neg_idx) = prompt.find("Negative prompt:") {
+            return &prompt[..neg_idx];
+        }
+        if let Some(steps_idx) = prompt.find("Steps:") {
+            return &prompt[..steps_idx];
+        }
+    }
+    prompt
+}
+
+/// カンマ・改行区切りのプロンプト文字列からタグを切り出し、1ファイル内の重複を
+/// 大文字小文字非依存で除去しながら `out` へ追記する。
+pub(crate) fn extract_tags_from_prompt_text(
+    prompt: &str,
+    out: &mut Vec<String>,
+    seen_lower: &mut std::collections::HashSet<String>,
+) {
+    let positive = strip_a1111_non_positive_sections(prompt);
+    for raw in positive.split(|c| c == ',' || c == '\n' || c == '\r') {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_lowercase();
+        if seen_lower.insert(lower) {
+            out.push(trimmed.to_string());
+        }
+    }
+}
+
+/// SQLite キャッシュの `metadata` JSON（`FullMetadata` 形式）から、
+/// ポジティブプロンプトおよび NovelAI V4 `characterPrompts[].prompt` のユニークタグ配列を抽出する。
+pub(crate) fn extract_tags_from_metadata_json(metadata_json: &str) -> Vec<String> {
+    let mut tags = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(metadata_json) else {
+        return tags;
+    };
+
+    if let Some(prompt_str) = val.get("prompt").and_then(|v| v.as_str()) {
+        if !prompt_str.is_empty() {
+            extract_tags_from_prompt_text(prompt_str, &mut tags, &mut seen);
+        }
+    }
+
+    if let Some(chars) = val
+        .get("params")
+        .and_then(|p| p.get("characterPrompts"))
+        .and_then(|v| v.as_array())
+    {
+        for c in chars {
+            if let Some(cp) = c.get("prompt").and_then(|v| v.as_str()) {
+                if !cp.is_empty() {
+                    extract_tags_from_prompt_text(cp, &mut tags, &mut seen);
+                }
+            }
+        }
+    }
+
+    tags
+}
+
+/// ファイル単位のユニークタグ配列群から、タグごとの出現ファイル件数を集計し、
+/// 件数降順・同数時はタグ名昇順（大文字小文字非依存→辞書順）で安定ソートして返す。
+pub(crate) fn compute_tag_frequencies_from_tag_lists(
+    tag_lists: &[std::sync::Arc<Vec<String>>],
+) -> Vec<crate::models::TagFrequencyItem> {
+    // lower -> (total_count, spelling_counts)
+    let mut map: crate::state::FastHashMap<String, (usize, std::collections::HashMap<String, usize>)> =
+        crate::state::FastHashMap::default();
+
+    for list in tag_lists {
+        for tag in list.iter() {
+            let trimmed = tag.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_lowercase();
+            let entry = map
+                .entry(lower)
+                .or_insert_with(|| (0, std::collections::HashMap::new()));
+            entry.0 += 1;
+            *entry.1.entry(trimmed.to_string()).or_insert(0) += 1;
+        }
+    }
+
+    let mut result: Vec<(String, String, usize)> = map
+        .into_iter()
+        .map(|(lower, (count, spellings))| {
+            // 同一タグの表記ゆれ（大文字小文字）は最多出現表記を採用し、同数は辞書順で決定的に選択する
+            let best_display = spellings
+                .into_iter()
+                .max_by(|(s1, c1), (s2, c2)| c1.cmp(c2).then_with(|| s2.cmp(s1)))
+                .map(|(s, _)| s)
+                .unwrap_or_else(|| lower.clone());
+            (lower, best_display, count)
+        })
+        .collect();
+
+    result.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+
+    result
+        .into_iter()
+        .map(|(_, tag, count)| crate::models::TagFrequencyItem { tag, count })
+        .collect()
+}
+
+/// 現在表示中の結果集合（`state.filtered_files`）を対象に、SQLite メタデータキャッシュおよび
+/// メモリ内タグキャッシュ（`state.tag_cache`）からタグ頻度一覧を集計する。
+/// ファイルを開き直さず、メタデータ取得済み（またはスマートフォルダ登録済み）のファイルのみを対象とする。
+pub(crate) fn get_tag_frequencies_inner(state: &AppState) -> Vec<crate::models::TagFrequencyItem> {
+    let files: Vec<std::sync::Arc<ImageFile>> = state.filtered_files.read().clone();
+    if files.is_empty() {
+        return Vec::new();
+    }
+    let is_smart = state.current_dir.read().starts_with("smart://");
+
+    let mut resolved: Vec<std::sync::Arc<Vec<String>>> = Vec::with_capacity(files.len());
+    let mut missing_files: Vec<std::sync::Arc<ImageFile>> = Vec::new();
+
+    {
+        let cache_lock = state.tag_cache.read();
+        for f in &files {
+            if !f.hash_key.is_empty() {
+                if let Some(tags) = cache_lock.get(f.hash_key.as_str()) {
+                    if !tags.is_empty() {
+                        resolved.push(std::sync::Arc::clone(tags));
+                    }
+                    continue;
+                }
+            }
+            if f.meta_loaded || !f.prompt.is_empty() || is_smart {
+                missing_files.push(std::sync::Arc::clone(f));
+            }
+        }
+    }
+
+    if !missing_files.is_empty() {
+        let mut unique_hashes: Vec<String> = Vec::new();
+        let mut seen_hashes: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for f in &missing_files {
+            if !f.hash_key.is_empty() && seen_hashes.insert(f.hash_key.to_string()) {
+                unique_hashes.push(f.hash_key.to_string());
+            }
+        }
+
+        let mut db_tags: crate::state::FastHashMap<String, std::sync::Arc<Vec<String>>> =
+            crate::state::FastHashMap::default();
+
+        if !unique_hashes.is_empty() {
+            if let Ok(conn) = state.db_conn.get() {
+                for chunk in unique_hashes.chunks(900) {
+                    let placeholders = vec!["?"; chunk.len()].join(",");
+                    let query = format!(
+                        "SELECT hash_key, IFNULL(metadata, ''), IFNULL(searchable_prompt, '') FROM cache WHERE hash_key IN ({})",
+                        placeholders
+                    );
+                    if let Ok(mut stmt) = conn.prepare(&query) {
+                        let params: Vec<&dyn rusqlite::ToSql> =
+                            chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+                        if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(params), |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, String>(2)?,
+                            ))
+                        }) {
+                            for (hash_key, meta_json, sp) in rows.flatten() {
+                                let tags = if !meta_json.is_empty() {
+                                    extract_tags_from_metadata_json(&meta_json)
+                                } else if !sp.is_empty() {
+                                    let mut t = Vec::new();
+                                    let mut s = std::collections::HashSet::new();
+                                    extract_tags_from_prompt_text(&sp, &mut t, &mut s);
+                                    t
+                                } else {
+                                    Vec::new()
+                                };
+                                db_tags.insert(hash_key, std::sync::Arc::new(tags));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !db_tags.is_empty() {
+            let mut cache_lock = state.tag_cache.write();
+            for (k, v) in &db_tags {
+                cache_lock.insert(k.clone(), std::sync::Arc::clone(v));
+            }
+        }
+
+        for f in &missing_files {
+            if !f.hash_key.is_empty() {
+                if let Some(tags) = db_tags.get(f.hash_key.as_str()) {
+                    if !tags.is_empty() {
+                        resolved.push(std::sync::Arc::clone(tags));
+                    }
+                    continue;
+                }
+            }
+            if !f.prompt.is_empty() {
+                let mut t = Vec::new();
+                let mut s = std::collections::HashSet::new();
+                extract_tags_from_prompt_text(&f.prompt, &mut t, &mut s);
+                if !t.is_empty() {
+                    resolved.push(std::sync::Arc::new(t));
+                }
+            }
+        }
+    }
+
+    compute_tag_frequencies_from_tag_lists(&resolved)
+}
+
+/// 現在表示中の結果集合（アクティブタブのフォルダ＋現在の検索・レーティング条件）に含まれる
+/// タグごとのファイル件数を頻度降順で返却する Tauri コマンド。
+#[tauri::command]
+async fn get_tag_frequencies(
+    app: tauri::AppHandle,
+) -> Result<Vec<crate::models::TagFrequencyItem>, String> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        get_tag_frequencies_inner(&state)
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 async fn clear_metadata_cache(
     state: tauri::State<'_, AppState>,
@@ -2390,14 +2628,24 @@ async fn clear_metadata_cache(
         file_paths_set.insert(norm_f);
     }
 
+    let mut cleared_hashes = Vec::new();
     {
         let mut lock = state.all_files.write();
         for f in lock.iter_mut() {
             if file_paths_set.contains(&f.path) {
+                if !f.hash_key.is_empty() {
+                    cleared_hashes.push(f.hash_key.to_string());
+                }
                 let f_mut = std::sync::Arc::make_mut(f);
                 f_mut.has_thumbnail_cache = false;
                 f_mut.meta_loaded = false;
             }
+        }
+    }
+    if !cleared_hashes.is_empty() {
+        let mut tag_cache = state.tag_cache.write();
+        for h in &cleared_hashes {
+            tag_cache.remove(h);
         }
     }
     {
@@ -3832,6 +4080,7 @@ pub(crate) fn reset_in_memory_caches_after_clear(state: &AppState) {
             }
         }
     }
+    state.tag_cache.write().clear();
     crate::audio::AUDIO_COVER_CACHE.lock().clear();
 }
 
@@ -4851,6 +5100,7 @@ fn main() {
             viewer_pool_ready: std::sync::atomic::AtomicBool::new(false),
             viewer_pool_spawned: std::sync::atomic::AtomicBool::new(false),
             smart_search_hydrated: std::sync::atomic::AtomicBool::new(false),
+            tag_cache: parking_lot::RwLock::new(state::FastHashMap::default()),
             db_conn,
             settings_db_conn,
             settings_db_existed: parking_lot::Mutex::new(settings_db_existed),
@@ -5024,6 +5274,7 @@ fn main() {
             check_conflicts,
             clear_metadata_cache,
             get_files_by_indices,
+            get_tag_frequencies,
             get_all_ratings,
             migrate_ratings,
             init_settings,
@@ -5099,6 +5350,7 @@ pub(crate) fn create_test_app_state(current_dir: &str) -> crate::state::AppState
         viewer_pool_ready: std::sync::atomic::AtomicBool::new(false),
         viewer_pool_spawned: std::sync::atomic::AtomicBool::new(false),
         smart_search_hydrated: std::sync::atomic::AtomicBool::new(false),
+        tag_cache: parking_lot::RwLock::new(crate::state::FastHashMap::default()),
         db_conn: db_conn.clone(),
         settings_db_conn: db_conn,
         settings_db_existed: parking_lot::Mutex::new(true),
@@ -11288,5 +11540,213 @@ mod viewer_tests {
         assert_eq!(get_path_type_inner(&missing_path.to_string_lossy()), "missing");
         assert_eq!(get_path_type_inner(""), "missing");
         assert_eq!(get_path_type_inner("   "), "missing");
+    }
+
+    #[test]
+    fn test_tag_frequency_extraction_and_sorting() {
+        // NovelAI V4: ベースプロンプトと characterPrompts を正しくカンマ単位で分離し、同一ファイル内の重複は1回だけ数える
+        let v4_json = serde_json::json!({
+            "path": "C:\\test\\v4.png",
+            "width": 832,
+            "height": 1216,
+            "prompt": "1girl, masterpiece, 1girl, 大淀",
+            "negativePrompt": "lowres, bad anatomy",
+            "params": {
+                "characterPrompts": [
+                    { "prompt": "大淀, glasses", "uc": "bad hands" },
+                    { "prompt": "明石, green hair", "uc": "blurry" }
+                ]
+            },
+            "source": "NovelAI",
+            "metadataSource": "PNG Chunk"
+        })
+        .to_string();
+        let v4_tags = extract_tags_from_metadata_json(&v4_json);
+        assert_eq!(
+            v4_tags,
+            vec!["1girl", "masterpiece", "大淀", "glasses", "明石", "green hair"]
+        );
+
+        // A1111 形式: Negative prompt: や Steps: / Sampler: 以降がタグに混入しないこと
+        let a1111_json = serde_json::json!({
+            "path": "C:\\test\\a1111.png",
+            "width": 512,
+            "height": 768,
+            "prompt": "1girl, solo, blue sky\nNegative prompt: lowres, worst quality\nSteps: 28, Sampler: Euler a, CFG scale: 7",
+            "negativePrompt": "",
+            "params": {},
+            "source": "A1111",
+            "metadataSource": "PNG Chunk"
+        })
+        .to_string();
+        let a1111_tags = extract_tags_from_metadata_json(&a1111_json);
+        assert_eq!(a1111_tags, vec!["1girl", "solo", "blue sky"]);
+
+        // MP3 などプロンプト空の音声メタデータはタグ0件となること
+        let audio_json = serde_json::json!({
+            "path": "C:\\test\\track.mp3",
+            "width": 0,
+            "height": 0,
+            "prompt": "",
+            "negativePrompt": "",
+            "params": { "title": "Song Title", "artist": "Artist Name" },
+            "source": "MP3",
+            "metadataSource": "ID3"
+        })
+        .to_string();
+        assert!(extract_tags_from_metadata_json(&audio_json).is_empty());
+
+        // 件数降順、同数時はタグ名昇順（大文字小文字非依存）かつ最多表記採用で安定ソートされること
+        let lists = vec![
+            std::sync::Arc::new(vec!["Beta".to_string(), "Masterpiece".to_string(), "alpha".to_string()]),
+            std::sync::Arc::new(vec!["masterpiece".to_string(), "alpha".to_string()]),
+            std::sync::Arc::new(vec!["masterpiece".to_string(), "gamma".to_string()]),
+        ];
+        let freq = compute_tag_frequencies_from_tag_lists(&lists);
+        assert_eq!(
+            freq,
+            vec![
+                crate::models::TagFrequencyItem { tag: "masterpiece".to_string(), count: 3 },
+                crate::models::TagFrequencyItem { tag: "alpha".to_string(), count: 2 },
+                crate::models::TagFrequencyItem { tag: "Beta".to_string(), count: 1 },
+                crate::models::TagFrequencyItem { tag: "gamma".to_string(), count: 1 },
+            ]
+        );
+    }
+
+    #[test]
+    fn test_get_tag_frequencies_inner_filtering_unloaded_watcher_and_smart_folder() {
+        let state = create_test_app_state("C:\\test");
+
+        let make_file = |name: &str, hash: &str, prompt: &str, meta_loaded: bool| {
+            let path = format!("C:\\test\\{}", name);
+            std::sync::Arc::new(ImageFile {
+                name: name.to_string(),
+                ext: compact_str::CompactString::new(".png"),
+                path,
+                size: 100,
+                mtime: 1,
+                ctime: 1,
+                has_thumbnail_cache: false,
+                width: 832,
+                height: 1216,
+                prompt: prompt.to_string(),
+                negative_prompt: String::new(),
+                source: "NovelAI".to_string(),
+                meta_loaded,
+                search_text: String::new(),
+                unified_search_text: format!("{} {}", name, prompt).to_lowercase(),
+                hash_key: compact_str::CompactString::new(hash),
+            })
+        };
+
+        // SQLite キャッシュへメタデータ JSON を登録
+        {
+            let conn = state.db_conn.get().unwrap();
+            let insert_meta = |hash: &str, path: &str, prompt: &str, char_prompt: Option<&str>| {
+                let mut params = serde_json::Map::new();
+                if let Some(cp) = char_prompt {
+                    params.insert(
+                        "characterPrompts".to_string(),
+                        serde_json::json!([{ "prompt": cp }]),
+                    );
+                }
+                let meta_json = serde_json::json!({
+                    "path": path,
+                    "width": 832,
+                    "height": 1216,
+                    "prompt": prompt,
+                    "negativePrompt": "",
+                    "params": params,
+                    "source": "NovelAI",
+                    "metadataSource": "PNG Chunk"
+                })
+                .to_string();
+                conn.execute(
+                    "INSERT INTO cache (hash_key, path, metadata, searchable_prompt, width, height) VALUES (?1, ?2, ?3, ?4, 832, 1216)",
+                    rusqlite::params![hash, path, meta_json, prompt.to_lowercase()],
+                )
+                .unwrap();
+            };
+
+            insert_meta("h1", "C:\\test\\f1.png", "1girl, 大淀", None);
+            insert_meta("h2", "C:\\test\\f2.png", "1girl, 明石", None);
+            insert_meta("h3", "C:\\test\\f3.png", "1girl", Some("大淀, 明石"));
+            insert_meta("h4", "C:\\test\\f4.png", "1girl, 大淀", None);
+            insert_meta("h5", "C:\\test\\f5.png", "1girl, 明石", None);
+            insert_meta("h6", "C:\\test\\f6.png", "1girl, 大淀, 明石", None);
+        }
+
+        // 初期状態: f1(大淀), f2(明石), f3(V4キャラ:大淀+明石), f_unloaded(未解析: 集計外)
+        let f1 = make_file("f1.png", "h1", "1girl, 大淀", true);
+        let f2 = make_file("f2.png", "h2", "1girl, 明石", true);
+        let f3 = make_file("f3.png", "h3", "1girl, 大淀, 明石", true);
+        let f_unloaded = make_file("unloaded.png", "h_unloaded", "", false);
+
+        *state.all_files.write() = vec![f1.clone(), f2.clone(), f3.clone(), f_unloaded.clone()];
+        state.rebuild_all_indices(&state.all_files.read());
+        apply_filters_and_sort(None, &state);
+
+        // 1. 全体集計（未解析ファイルは入らない、V4 characterPrompts も正しく分離）
+        let all_freq = get_tag_frequencies_inner(&state);
+        assert_eq!(
+            all_freq,
+            vec![
+                crate::models::TagFrequencyItem { tag: "1girl".to_string(), count: 3 },
+                crate::models::TagFrequencyItem { tag: "大淀".to_string(), count: 2 },
+                crate::models::TagFrequencyItem { tag: "明石".to_string(), count: 2 },
+            ]
+        );
+
+        // 2. 「大淀」のみで絞り込み -> f1, f3 のみに再計算される（f2 は除外）
+        *state.search_query.write() = "大淀".to_string();
+        apply_filters_and_sort(None, &state);
+        let filtered_freq = get_tag_frequencies_inner(&state);
+        assert_eq!(
+            filtered_freq,
+            vec![
+                crate::models::TagFrequencyItem { tag: "1girl".to_string(), count: 2 },
+                crate::models::TagFrequencyItem { tag: "大淀".to_string(), count: 2 },
+                crate::models::TagFrequencyItem { tag: "明石".to_string(), count: 1 },
+            ]
+        );
+
+        // 3. 「大淀」絞り込み中にファイル追加: 大淀のみ(f4), 明石のみ(f5), 大淀+明石(f6)
+        //    -> f4 は大淀に反映、f5(明石のみ)は反映されない、f6(大淀+明石)は両方に反映
+        {
+            let mut all = state.all_files.write();
+            all.push(make_file("f4.png", "h4", "1girl, 大淀", true));
+            all.push(make_file("f5.png", "h5", "1girl, 明石", true));
+            all.push(make_file("f6.png", "h6", "1girl, 大淀, 明石", true));
+        }
+        state.rebuild_all_indices(&state.all_files.read());
+        apply_filters_and_sort(None, &state);
+        let after_add_freq = get_tag_frequencies_inner(&state);
+        assert_eq!(
+            after_add_freq,
+            vec![
+                crate::models::TagFrequencyItem { tag: "1girl".to_string(), count: 4 },
+                crate::models::TagFrequencyItem { tag: "大淀".to_string(), count: 4 },
+                crate::models::TagFrequencyItem { tag: "明石".to_string(), count: 2 },
+            ]
+        );
+
+        // 4. スマートフォルダ表示時（meta_loaded = false のままでも hash_key から DB 参照で集計できること）
+        *state.current_dir.write() = "smart://sf_kancolle".to_string();
+        *state.search_query.write() = String::new();
+        state.tag_cache.write().clear();
+        let sf1 = make_file("f1.png", "h1", "", false);
+        let sf2 = make_file("f2.png", "h2", "", false);
+        *state.all_files.write() = vec![sf1.clone(), sf2.clone()];
+        *state.filtered_files.write() = vec![sf1, sf2];
+        let smart_freq = get_tag_frequencies_inner(&state);
+        assert_eq!(
+            smart_freq,
+            vec![
+                crate::models::TagFrequencyItem { tag: "1girl".to_string(), count: 2 },
+                crate::models::TagFrequencyItem { tag: "大淀".to_string(), count: 1 },
+                crate::models::TagFrequencyItem { tag: "明石".to_string(), count: 1 },
+            ]
+        );
     }
 }

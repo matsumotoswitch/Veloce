@@ -158,6 +158,8 @@ textarea {
 #center-bottom:focus-visible,
 #dir-tree:focus-visible,
 #smart-folders-list:focus-visible,
+#tag-frequency-section:focus-visible,
+#tag-frequency-list:focus-visible,
 #search-bar:focus-visible {
   box-shadow: none;
 }

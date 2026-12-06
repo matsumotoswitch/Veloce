@@ -81,6 +81,7 @@ import {
   debouncedUpdateSmartFolderCounts,
   initSmartFolders as initSmartFolderModule
 } from './renderer-smart-folder.js';
+import { createTagFrequencyController } from './renderer-tag-frequency.js';
 import {
   initNav,
   updateNavButtons,
@@ -416,6 +417,13 @@ export function applyRatingUI(path, rating, isOptimistic = false) {
 let pendingRefreshResetScroll = false;
 let pendingRefreshResetPreload = false;
 
+let tagFrequencyController = null;
+const debouncedRefreshTagFrequencies = debounce(() => {
+  if (tagFrequencyController) {
+    tagFrequencyController.refresh();
+  }
+}, 250);
+
 const _internalScheduleRefresh = debounce(async () => {
   const shouldResetScroll = pendingRefreshResetScroll;
   const shouldResetPreload = pendingRefreshResetPreload;
@@ -431,6 +439,9 @@ const _internalScheduleRefresh = debounce(async () => {
   }
 
   await appState.setViewParams();
+  if (tagFrequencyController) {
+    tagFrequencyController.refresh();
+  }
   uiManager.renderAll(shouldResetScroll);
   uiManager.updateSelectionUI();
   if (appState.selectedIndex === -1) {
@@ -2359,6 +2370,9 @@ window.addEventListener('DOMContentLoaded', async () => {
           if (typeof uiManager.updateVirtualList === 'function') {
             uiManager.updateVirtualList(true);
           }
+          if (tagFrequencyController) {
+            tagFrequencyController.refresh();
+          }
           if (appState.selection.size > 0) {
             const idx = Array.from(appState.selection)[0];
             window.veloceAPI.getFileByIndex(idx).then(file => {
@@ -2366,6 +2380,9 @@ window.addEventListener('DOMContentLoaded', async () => {
             });
           }
         }
+      } else {
+        // 情報取得の進行に合わせてタグ頻度も段階的に追従させる
+        debouncedRefreshTagFrequencies();
       }
     });
   }
@@ -2409,6 +2426,9 @@ window.addEventListener('DOMContentLoaded', async () => {
       appState.preloadCursor = 0;
       uiManager.renderAll();
       uiManager.updateSelectionUI();
+      if (tagFrequencyController) {
+        tagFrequencyController.refresh({ resetExpand: true });
+      }
       if (appState.selectedIndex === -1) {
         clearMetadataUI();
       } else if (appState.selection.size > 1) {
@@ -2724,6 +2744,21 @@ window.addEventListener('DOMContentLoaded', async () => {
     appState.layout.leftTopVisible = false;
   }
 
+  const savedLeftBottomHeight = getSetting('leftBottomHeight');
+  if (savedLeftBottomHeight) {
+    const parsedH = parseInt(savedLeftBottomHeight, 10);
+    if (!isNaN(parsedH) && parsedH > 0) {
+      appState.layout.leftBottomHeight = parsedH;
+    }
+  }
+
+  const savedLeftBottomVisible = getSetting('leftBottomVisible');
+  if (savedLeftBottomVisible !== null) {
+    appState.layout.leftBottomVisible = savedLeftBottomVisible === 'true';
+  } else if (savedLeftBottomHeight === '0px') {
+    appState.layout.leftBottomVisible = false;
+  }
+
   const savedRightTopHeight = getSetting('rightTopHeight');
   if (savedRightTopHeight) {
     const parsedH = parseInt(savedRightTopHeight, 10);
@@ -2762,8 +2797,12 @@ window.addEventListener('DOMContentLoaded', async () => {
   updateThumbnailSize();
 
   const updateFilterIndicator = () => {
+    const currentQuery = (uiManager.elements.searchBar ? uiManager.elements.searchBar.value : appState.searchQuery) || '';
+    if (tagFrequencyController) {
+      tagFrequencyController.updateSelectionHighlight(currentQuery);
+    }
     if (!uiManager.elements.searchClearBtn) return;
-    const hasSearch = !!(uiManager.elements.searchBar && uiManager.elements.searchBar.value.trim() !== '');
+    const hasSearch = currentQuery.trim() !== '';
     const hasRatingFilter = appState.ratingFilterVal !== 0;
     if (hasSearch || hasRatingFilter) {
       uiManager.elements.searchClearBtn.classList.add('active');
@@ -2771,6 +2810,92 @@ window.addEventListener('DOMContentLoaded', async () => {
       uiManager.elements.searchClearBtn.classList.remove('active');
     }
   };
+
+  /**
+   * タグチップの Shift+クリックおよびタグ頻度パネルのクリックで共有する
+   * 検索クエリトグル処理。パネル独自の絞り込み状態を持たず検索バーを単一ソースとする。
+   * @param {string} rawTagText - 対象タグ文字列
+   * @param {'include'|'exclude'} [mode='include'] - フィルタ種別
+   * @param {HTMLElement|null} [sourceEl=null] - グロー演出対象要素
+   */
+  const applyTagFilterToggle = (rawTagText, mode = 'include', sourceEl = null) => {
+    const tagText = typeof rawTagText === 'string' ? rawTagText.trim() : '';
+    if (!tagText) return;
+
+    const currentQuery = (uiManager.elements.searchBar ? uiManager.elements.searchBar.value : appState.searchQuery) || '';
+    const prevCount = currentQuery.split(',').map(t => t.trim()).filter(Boolean).length;
+    const nextQuery = toggleTagInQuery(currentQuery, tagText, mode);
+    const nextCount = nextQuery.split(',').map(t => t.trim()).filter(Boolean).length;
+    const isAdded = nextCount > prevCount;
+
+    if (uiManager.elements.searchBar) {
+      uiManager.elements.searchBar.value = nextQuery;
+    }
+    appState.searchQuery = nextQuery;
+    updateFilterIndicator();
+    if (tagFrequencyController) {
+      tagFrequencyController.updateSelectionHighlight(nextQuery);
+    }
+    scheduleRefresh(true);
+
+    const displayTxt = tagText.length > 30 ? tagText.substring(0, 30) + '...' : tagText;
+    const prefix = mode === 'exclude'
+      ? (isAdded ? '除外に追加: ' : '除外から解除: ')
+      : (isAdded ? 'フィルタに追加: ' : 'フィルタから解除: ');
+    if (typeof uiManager !== 'undefined' && uiManager) {
+      uiManager.showToast(prefix + displayTxt, 3000, null, 'success');
+      if (sourceEl) {
+        uiManager.applyGlowEffect(sourceEl);
+      }
+      if (typeof uiManager.hideCustomTooltip === 'function') {
+        uiManager.hideCustomTooltip();
+      }
+    } else if (typeof showNotification === 'function') {
+      showNotification(prefix + displayTxt, 'success');
+    }
+  };
+
+  const tagFrequencyClearBtn = document.getElementById('tag-frequency-clear-btn');
+  if (tagFrequencyClearBtn) {
+    tagFrequencyClearBtn.innerHTML = UIManager.ICONS.ERASER;
+    uiManager.bindTooltip(tagFrequencyClearBtn, 'タグの選択をすべて解除');
+  }
+
+  tagFrequencyController = createTagFrequencyController({
+    listEl: document.getElementById('tag-frequency-list'),
+    clearBtn: tagFrequencyClearBtn,
+    getSearchQuery: () => (uiManager.elements.searchBar ? uiManager.elements.searchBar.value : appState.searchQuery) || '',
+    fetchTagFrequencies: async () => {
+      if (window.veloceAPI && typeof window.veloceAPI.getTagFrequencies === 'function') {
+        return await window.veloceAPI.getTagFrequencies();
+      }
+      return [];
+    },
+    onToggleTag: (tag, rowEl) => {
+      applyTagFilterToggle(tag, 'include', rowEl);
+    },
+    onClearTags: (nextQuery, _removedCount, btnEl) => {
+      if (uiManager.elements.searchBar) {
+        uiManager.elements.searchBar.value = nextQuery;
+      }
+      appState.searchQuery = nextQuery;
+      updateFilterIndicator();
+      if (tagFrequencyController) {
+        tagFrequencyController.updateSelectionHighlight(nextQuery);
+      }
+      scheduleRefresh(true);
+
+      if (typeof uiManager !== 'undefined' && uiManager) {
+        uiManager.showToast('タグの選択を解除しました', 3000, null, 'success');
+        if (btnEl) {
+          uiManager.applyGlowEffect(btnEl);
+        }
+        if (typeof uiManager.hideCustomTooltip === 'function') {
+          uiManager.hideCustomTooltip();
+        }
+      }
+    }
+  });
 
   if (uiManager.elements.searchBar) {
     setupSearchBarEvents(uiManager.elements.searchBar, {
@@ -3217,32 +3342,7 @@ window.addEventListener('DOMContentLoaded', async () => {
             if (!tagText) return;
 
             const mode = resolveChipFilterMode(tagEl);
-            const currentQuery = (uiManager.elements.searchBar ? uiManager.elements.searchBar.value : appState.searchQuery) || '';
-            const prevCount = currentQuery.split(',').map(t => t.trim()).filter(Boolean).length;
-            const nextQuery = toggleTagInQuery(currentQuery, tagText, mode);
-            const nextCount = nextQuery.split(',').map(t => t.trim()).filter(Boolean).length;
-            const isAdded = nextCount > prevCount;
-
-            if (uiManager.elements.searchBar) {
-              uiManager.elements.searchBar.value = nextQuery;
-            }
-            appState.searchQuery = nextQuery;
-            updateFilterIndicator();
-            scheduleRefresh(true);
-
-            const displayTxt = tagText.length > 30 ? tagText.substring(0, 30) + '...' : tagText;
-            const prefix = mode === 'exclude'
-              ? (isAdded ? '除外に追加: ' : '除外から解除: ')
-              : (isAdded ? 'フィルタに追加: ' : 'フィルタから解除: ');
-            if (typeof uiManager !== 'undefined' && uiManager) {
-              uiManager.showToast(prefix + displayTxt, 3000, null, 'success');
-              uiManager.applyGlowEffect(tagEl);
-              if (typeof uiManager.hideCustomTooltip === 'function') {
-                uiManager.hideCustomTooltip();
-              }
-            } else if (typeof showNotification === 'function') {
-              showNotification(prefix + displayTxt, 'success');
-            }
+            applyTagFilterToggle(tagText, mode, tagEl);
             return;
           }
 

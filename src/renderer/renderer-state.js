@@ -164,6 +164,8 @@ export const layoutState = {
   rightVisible: getSafeSetting('rightVisible', 'true') !== 'false',         // 右ペインの表示状態
   leftTopHeight: parseInt(getSafeSetting('leftTopHeight', '150'), 10),
   leftTopVisible: getSafeSetting('leftTopVisible', 'true') !== 'false',
+  leftBottomHeight: parseInt(getSafeSetting('leftBottomHeight', '180'), 10),
+  leftBottomVisible: getSafeSetting('leftBottomVisible', 'true') !== 'false',
   rightTopHeight: parseInt(getSafeSetting('rightTopHeight', '200'), 10),
   rightTopVisible: getSafeSetting('rightTopVisible', 'true') !== 'false'
 };
