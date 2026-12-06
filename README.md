@@ -2,9 +2,12 @@
 ## 概要 / Overview
 Veloce（ヴェローチェ）は、AI生成画像に埋め込まれたメタデータ（プロンプト・生成パラメータ）を解析・表示する、軽量なデスクトップ画像ビューアー＆マネージャーです。
 
-<p align="center">
-  <img src="docs/images/veloce.png" alt="Veloce 画面イメージ" width="100%">
-</p>
+<table>
+  <tr>
+    <td align="center"><img src="docs/images/darkmode.png" alt="Veloce ダークモード" width="100%"><br>ダークモード</td>
+    <td align="center"><img src="docs/images/lightmode.png" alt="Veloce ライトモード" width="100%"><br>ライトモード</td>
+  </tr>
+</table>
 
 ## 主な特徴 / Features
 *  **軽快な起動レスポンス:** TauriによるOSネイティブWebViewの活用とRustバックエンドにより、軽量なバイナリで素早く起動します。
