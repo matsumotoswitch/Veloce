@@ -151,8 +151,8 @@
   --tab-inactive-bg: #c4c8da;
   --border-color: #b6bbd0;
   --border-color-light: #ccd0dd;
-  --text-color: #343b58;
-  --text-rgb: 52, 59, 88;
+  --text-color: #171b2e;
+  --text-rgb: 23, 27, 46;
   --accent-color: #257e8c;
   --accent-rgb: 37, 126, 140;
   --accent-hover: #2e96a6;
@@ -180,7 +180,7 @@
   --dialog-bg: #e1e2e7;
   --viewer-bg: #d5d6db;
   --viewer-bg-rgb: 213, 214, 219;
-  --text-light: #343b58;
+  --text-light: #171b2e;
   --checkerboard-dark: #c4c8da;
   --checkerboard-light: #e9e9ed;
   --palette-default: #68709a;

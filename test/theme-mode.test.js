@@ -215,7 +215,9 @@ describe('Theme Architecture (Dual Theme: Dark & Light Mode Architecture)', () =
       expect(lightBlock).toContain('--bookmark-bar-bg: #d5d6db;');
       expect(lightBlock).toContain('--tab-inactive-bg: #c4c8da;');
       expect(lightBlock).toContain('--titlebar-bg: #b6bbd0;');
-      expect(lightBlock).toContain('--text-color: #343b58;');
+      expect(lightBlock).toContain('--text-color: #171b2e;');
+      expect(lightBlock).toContain('--text-rgb: 23, 27, 46;');
+      expect(lightBlock).toContain('--text-light: #171b2e;');
       expect(lightBlock).toContain('--accent-color: #257e8c;');
       expect(lightBlock).toContain('--accent-rgb: 37, 126, 140;');
       expect(lightBlock).toContain('--accent-hover: #2e96a6;');
