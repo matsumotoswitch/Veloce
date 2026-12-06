@@ -101,7 +101,7 @@
 }
 
 :root[data-theme="light"] #tab-container .tab-item {
-  color: #343b58 !important;
+  color: var(--text-color) !important;
   opacity: 1 !important;
   border-left: 1px solid rgba(0, 0, 0, 0.08) !important;
   border-right: 1px solid rgba(0, 0, 0, 0.08) !important;
@@ -115,7 +115,7 @@
 
 :root[data-theme="light"] #tab-container .tab-item:not(.active):hover {
   background-color: rgba(255, 255, 255, 0.65) !important;
-  color: #343b58 !important;
+  color: var(--text-color) !important;
 }
 
 :root[data-theme="light"] .titlebar #new-tab-btn {
@@ -177,11 +177,11 @@
 }
 
 :root[data-theme="light"] #file-table tbody {
-  background: #e1e2e7;
+  background: var(--bg-color);
 }
 
 :root[data-theme="light"] #center-bottom {
-  background: #e1e2e7;
+  background: var(--bg-color);
 }
 
 :root[data-theme="light"] #inspector-section {
@@ -256,7 +256,7 @@
 }
 
 :root[data-theme="light"] #file-table tr:hover:not(.selected) {
-  background-color: rgba(var(--accent-rgb), 0.04) !important;
+  background-color: var(--accent-hover-tint) !important;
 }
 
 /* フォルダツリー・スマートフォルダのライト用選択・ホバースタイル */
@@ -267,7 +267,7 @@
 }
 
 :root[data-theme="light"] #dir-tree .tree-item:hover:not(.selected) {
-  background-color: rgba(var(--accent-rgb), 0.04) !important;
+  background-color: var(--accent-hover-tint) !important;
   color: var(--text-color) !important;
 }
 
@@ -284,7 +284,7 @@
 }
 
 :root[data-theme="light"] .smart-folder-item:hover:not(.selected) {
-  background-color: rgba(var(--accent-rgb), 0.04) !important;
+  background-color: var(--accent-hover-tint) !important;
   color: var(--text-color) !important;
 }
 

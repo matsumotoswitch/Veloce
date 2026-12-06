@@ -944,7 +944,7 @@ input:-webkit-autofill:focus {
 
 .icon-grid .icon-btn.active {
   border-color: var(--accent-color) !important;
-  background: var(--accent-hover-tint) !important;
+  background: var(--accent-subtle) !important;
 }
 
 /* --- お気に入り: カラー選択パレット --- */

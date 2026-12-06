@@ -240,7 +240,9 @@ describe('Theme Architecture (Dual Theme: Dark & Light Mode Architecture)', () =
     it('should define light theme selection/hover rules and share base #file-table tr.selected style with dark theme', () => {
       expect(layoutContent).not.toContain(':root[data-theme="light"] #file-table tr.selected');
       expect(layoutContent).not.toContain(':root[data-theme="light"] #file-table tr.selected td:first-child');
-      expect(layoutContent).toContain(':root[data-theme="light"] #file-table tr:hover:not(.selected)');
+      const lightFileHoverMatch = layoutContent.match(/:root\[data-theme="light"\]\s+#file-table\s+tr:hover:not\(\.selected\)\s*\{([^}]+)\}/);
+      expect(lightFileHoverMatch).not.toBeNull();
+      expect(lightFileHoverMatch[1]).toContain('background-color: var(--accent-hover-tint) !important;');
 
       const lightTreeSelMatch = layoutContent.match(/:root\[data-theme="light"\]\s+#dir-tree\s+\.tree-item\.selected\s*\{([^}]+)\}/);
       expect(lightTreeSelMatch).not.toBeNull();
@@ -252,11 +254,11 @@ describe('Theme Architecture (Dual Theme: Dark & Light Mode Architecture)', () =
 
       const lightTreeHoverMatch = layoutContent.match(/:root\[data-theme="light"\]\s+#dir-tree\s+\.tree-item:hover:not\(\.selected\)\s*\{([^}]+)\}/);
       expect(lightTreeHoverMatch).not.toBeNull();
-      expect(lightTreeHoverMatch[1]).toContain('background-color: rgba(var(--accent-rgb), 0.04) !important;');
+      expect(lightTreeHoverMatch[1]).toContain('background-color: var(--accent-hover-tint) !important;');
 
       const lightSmartHoverMatch = layoutContent.match(/:root\[data-theme="light"\]\s+\.smart-folder-item:hover:not\(\.selected\)\s*\{([^}]+)\}/);
       expect(lightSmartHoverMatch).not.toBeNull();
-      expect(lightSmartHoverMatch[1]).toContain('background-color: rgba(var(--accent-rgb), 0.04) !important;');
+      expect(lightSmartHoverMatch[1]).toContain('background-color: var(--accent-hover-tint) !important;');
 
       const lightBookmarkSelMatch = layoutContent.match(/:root\[data-theme="light"\]\s+\.bookmark-item\.selected\s*\{([^}]+)\}/);
       expect(lightBookmarkSelMatch).not.toBeNull();
@@ -279,7 +281,18 @@ describe('Theme Architecture (Dual Theme: Dark & Light Mode Architecture)', () =
       expect(layoutContent).toContain(':root[data-theme="light"] #bookmark-bar');
       expect(layoutContent).toContain('background-color: var(--bookmark-bar-bg);');
       expect(layoutContent).toContain(':root[data-theme="light"] #tab-container .tab-item');
-      expect(layoutContent).toContain('color: #343b58 !important;');
+      const lightTabMatch = layoutContent.match(/:root\[data-theme="light"\]\s+#tab-container\s+\.tab-item\s*\{([^}]+)\}/);
+      expect(lightTabMatch).not.toBeNull();
+      expect(lightTabMatch[1]).toContain('color: var(--text-color) !important;');
+      const lightTabHoverMatch = layoutContent.match(/:root\[data-theme="light"\]\s+#tab-container\s+\.tab-item:not\(\.active\):hover\s*\{([^}]+)\}/);
+      expect(lightTabHoverMatch).not.toBeNull();
+      expect(lightTabHoverMatch[1]).toContain('color: var(--text-color) !important;');
+      const lightFileBodyMatch = layoutContent.match(/:root\[data-theme="light"\]\s+#file-table\s+tbody\s*\{([^}]+)\}/);
+      expect(lightFileBodyMatch).not.toBeNull();
+      expect(lightFileBodyMatch[1]).toContain('background: var(--bg-color);');
+      const lightCenterBottomMatch = layoutContent.match(/:root\[data-theme="light"\]\s+#center-bottom\s*\{([^}]+)\}/);
+      expect(lightCenterBottomMatch).not.toBeNull();
+      expect(lightCenterBottomMatch[1]).toContain('background: var(--bg-color);');
       expect(layoutContent).toContain(':root[data-theme="light"] #tab-container .tab-item.active::after');
       const lightActiveTabMatch = layoutContent.match(/:root\[data-theme="light"\]\s+#tab-container\s+\.tab-item\.active\s*\{([^}]+)\}/);
       expect(lightActiveTabMatch).not.toBeNull();

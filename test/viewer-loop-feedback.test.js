@@ -214,7 +214,8 @@ describe('Viewer Loop Boundary Feedback (Phase 6)', () => {
 
       expect(cssContent).toContain('.viewer-body.viewer-edge-glow::after');
       expect(cssContent).toContain('@keyframes viewerEdgeFade');
-      expect(cssContent).toContain('--accent-color');
+      expect(cssContent).toContain('box-shadow: inset 0 0 24px var(--accent-color);');
+      expect(cssContent).not.toContain('#1a73e8');
     });
   });
 });

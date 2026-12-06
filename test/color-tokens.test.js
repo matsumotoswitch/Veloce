@@ -435,6 +435,7 @@ describe('Design Token and Color Consistency (AGENTS.md Sec 2)', () => {
     // ドロップダウンメニューのホバー (0.25) と選択 (0.12)
     expect(dialogsContent).toMatch(/\.custom-select-item:hover\s*\{[^}]*background-color:\s*var\(--accent-hover-tint\);/);
     expect(dialogsContent).toMatch(/\.custom-select-item\.selected\s*\{[^}]*background-color:\s*var\(--accent-subtle\);/);
+    expect(dialogsContent).toMatch(/\.icon-grid\s+\.icon-btn\.active\s*\{[^}]*background:\s*var\(--accent-subtle\)\s*!important;/);
 
     // テーブル・ツリー行ホバー (0.25) と選択 (0.40)
     expect(layoutContent).toMatch(/#file-table\s+tr:hover\s*\{[^}]*background:\s*var\(--accent-hover-tint\);/);
