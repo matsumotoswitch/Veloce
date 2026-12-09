@@ -4216,6 +4216,7 @@ dependencies = [
  "trash",
  "urlencoding",
  "windows 0.62.2",
+ "windows-core",
  "xxhash-rust",
  "zune-core",
  "zune-jpeg",

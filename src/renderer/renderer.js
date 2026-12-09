@@ -1532,7 +1532,7 @@ async function handleItemContextMenu(e, isGrid) {
 
 uiManager.elements.thumbnailGrid.addEventListener('click', (e) => handleItemClick(e, true));
 uiManager.elements.thumbnailGrid.addEventListener('dblclick', (e) => handleItemDblClick(e, true));
-uiManager.elements.thumbnailGrid.addEventListener('dragstart', (e) => handleItemDragStart(e, true));
+uiManager.elements.thumbnailGrid.addEventListener('dragstart', (e) => handleItemDragStart(e, true, { showNotification }));
 uiManager.elements.thumbnailGrid.addEventListener('contextmenu', (e) => handleItemContextMenu(e, true));
 
 // サムネイル上のファイル名の箇所に来たときだけカスタムツールチップを表示
@@ -1585,7 +1585,7 @@ uiManager.elements.thumbnailGrid.addEventListener('mousedown', () => {
 
 uiManager.elements.fileListBody.addEventListener('click', (e) => handleItemClick(e, false));
 uiManager.elements.fileListBody.addEventListener('dblclick', (e) => handleItemDblClick(e, false));
-uiManager.elements.fileListBody.addEventListener('dragstart', (e) => handleItemDragStart(e, false));
+uiManager.elements.fileListBody.addEventListener('dragstart', (e) => handleItemDragStart(e, false, { showNotification }));
 uiManager.elements.fileListBody.addEventListener('contextmenu', (e) => handleItemContextMenu(e, false));
 
 // ファイル一覧テーブルのカスタムツールチップ表示

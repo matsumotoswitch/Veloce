@@ -107,12 +107,15 @@ export const dndState = {
   indices: [],
   cachedRoot: null,
   isAppDragging: false,
+  isExternalDragging: false,
+  dragSessionId: 0,
   pendingRefresh: false,
   reset() {
     this.paths = [];
     this.indices = [];
     this.cachedRoot = null;
     this.isAppDragging = false;
+    this.isExternalDragging = false;
   }
 };
 
@@ -284,6 +287,10 @@ class AppState {
       dndState.indices = val.indices || [];
       dndState.cachedRoot = val.cachedRoot !== undefined ? val.cachedRoot : null;
       dndState.isAppDragging = !!val.isAppDragging;
+      dndState.isExternalDragging = !!val.isExternalDragging;
+      if (typeof val.dragSessionId === 'number') {
+        dndState.dragSessionId = val.dragSessionId;
+      }
       dndState.pendingRefresh = !!val.pendingRefresh;
     }
   }

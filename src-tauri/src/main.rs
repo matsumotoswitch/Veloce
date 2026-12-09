@@ -21,6 +21,7 @@ use std::time::UNIX_EPOCH;
 use tauri::Manager;
 
 pub mod audio;
+pub mod drag_out;
 pub mod smart_folder;
 pub mod metadata;
 pub mod thumbnail;
@@ -5271,6 +5272,8 @@ fn main() {
             smart_folder::get_smart_folder_counts,
             open_in_explorer,
             launch_app_with_files,
+            drag_out::start_external_drag,
+            drag_out::set_external_drag_hover_mode,
             check_conflicts,
             clear_metadata_cache,
             get_files_by_indices,

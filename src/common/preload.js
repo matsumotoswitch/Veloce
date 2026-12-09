@@ -75,6 +75,8 @@ const { LogicalSize, LogicalPosition } = tauriWindow;
  * @property {() => Promise<void>} clearCache
  * @property {() => Promise<{path: string, totalSizeBytes: number}>} getCacheInfo
  * @property {() => Promise<void>} openInExplorer
+ * @property {(indices: number[], draggedIndex?: number) => Promise<{status: 'dropped'|'cancelled', count: number}>} startExternalDrag
+ * @property {(mode: 'none'|'same_drive'|'diff_drive') => Promise<void>} setExternalDragHoverMode
  * @property {() => Promise<number>} getVideoServerPort
  * @property {() => Promise<string>} getVideoServerToken
  * @property {(filePath: string) => Promise<{data_url: string, width: number, height: number, header_bytes: number, payload_bytes: number, total_bytes: number, total_pixels: number, image_total_pixels: number, coverage_percent: number, occupied_columns: number}|null>} getAlphaOverlayImage
@@ -632,6 +634,23 @@ window.veloceAPI = {
    */
   launchAppWithFiles: (program, args, filePaths) =>
     invoke('launch_app_with_files', { program, args, filePaths }),
+  /**
+   * 選択インデックス一覧と掴んだアイテムのインデックスを Rust 側へ渡し、
+   * Windows ネイティブ OLE ドラッグ（コピー効果）を開始する。
+   * @param {number[]} indices - 選択中アイテムのインデックス配列
+   * @param {number} [draggedIndex] - 実際に掴んだアイテムのインデックス
+   * @returns {Promise<{status: 'dropped'|'cancelled', count: number}>}
+   */
+  startExternalDrag: (indices, draggedIndex) =>
+    invoke('start_external_drag', { indices, draggedIndex }),
+  /**
+   * ネイティブドラッグ中のフォルダツリーホバー状態（'same_drive' | 'diff_drive' | 'none'）を
+   * Rust 側の GiveFeedback カーソル出し分けへ通知する。
+   * @param {'none'|'same_drive'|'diff_drive'} mode
+   * @returns {Promise<void>}
+   */
+  setExternalDragHoverMode: (mode) =>
+    invoke('set_external_drag_hover_mode', { mode }),
   /**
    * メタデータキャッシュをクリア
    */

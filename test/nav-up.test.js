@@ -245,16 +245,16 @@ describe('Navigate Up (Parent Folder) Button & Shortcut', () => {
     expect(window.veloceAPI.loadDirectory).not.toHaveBeenCalled();
   });
 
-  it('documents Alt + ↑ shortcut in the help overlay and README.md', () => {
+  it('documents Alt + ↑ shortcut in the help overlay and manual.md', () => {
     toggleHelpOverlay(true);
     const overlay = document.getElementById('help-overlay');
     expect(overlay).not.toBeNull();
     expect(overlay.textContent).toContain('ひとつ上のフォルダへ移動');
     toggleHelpOverlay(false);
 
-    const readmePath = path.resolve(process.cwd(), 'README.md');
-    const readme = fs.readFileSync(readmePath, 'utf-8');
-    expect(readme).toContain('| `Alt + ↑` | ひとつ上のフォルダへ移動 |');
+    const manualPath = path.resolve(process.cwd(), 'docs/manual.md');
+    const manual = fs.readFileSync(manualPath, 'utf-8');
+    expect(manual).toMatch(/`Alt \+ ↑`[^\r\n]*ひとつ上のフォルダへ移動/);
   });
 });
 
