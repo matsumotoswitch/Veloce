@@ -136,6 +136,52 @@ pub fn get_viewer_hash_str(target_path: Option<&String>) -> String {
     }
 }
 
+/// `open_viewer` 呼び出し時の表示対象パス・開始インデックス・パス一覧を解決する。
+/// - `override_paths`（重複グループ等）が指定された場合はその一覧を使用し、`file_path` に一致する位置を開始インデックスとする。
+/// - `override_paths` 未指定で `file_path` が現在フォルダの `state.image_paths` に存在しない場合は、
+///   別フォルダ一覧と混在させず `[file_path]` 単独一覧（インデックス 0）として解決する。
+/// 戻り値の第4要素はカスタムパス一覧が使用されたかを示す（`true` の場合は `state.filtered_files` による寸法フォールバックを行わない）。
+pub fn resolve_viewer_open_target(
+    state: &AppState,
+    current_index: usize,
+    file_path: Option<String>,
+    override_paths: Option<Vec<String>>,
+) -> (Option<String>, usize, std::sync::Arc<Vec<String>>, bool) {
+    if let Some(custom_paths) = override_paths {
+        if !custom_paths.is_empty() {
+            let resolved_idx = if let Some(ref fp) = file_path {
+                custom_paths
+                    .iter()
+                    .position(|p| p == fp)
+                    .unwrap_or_else(|| std::cmp::min(current_index, custom_paths.len() - 1))
+            } else {
+                std::cmp::min(current_index, custom_paths.len() - 1)
+            };
+            let target = custom_paths.get(resolved_idx).cloned().or(file_path);
+            return (target, resolved_idx, std::sync::Arc::new(custom_paths), true);
+        }
+    }
+
+    let paths = state.image_paths.read();
+    if let Some(fp) = file_path {
+        if paths.get(current_index).map(|p| p == &fp).unwrap_or(false) {
+            return (Some(fp), current_index, std::sync::Arc::clone(&paths), false);
+        }
+        // O(1) 逆引きインデックスを活用して即座にインデックスを解決（O(N) 線形探索を排除）
+        if let Some(idx) = state.path_to_filtered_idx.read().get(&fp).copied() {
+            return (Some(fp), idx, std::sync::Arc::clone(&paths), false);
+        }
+        return (Some(fp.clone()), 0, std::sync::Arc::new(vec![fp]), true);
+    }
+
+    (
+        paths.get(current_index).cloned(),
+        current_index,
+        std::sync::Arc::clone(&paths),
+        false,
+    )
+}
+
 /// 独立画像ビューアーウィンドウを開く
 /// Window Pool 内に非表示で待機中のウィンドウが存在する場合はそれを再利用し、
 /// 存在しない場合は新規生成して 'viewer-init-session' イベント経由で表示状態を初期化する
@@ -145,29 +191,24 @@ pub async fn open_viewer(
     state: tauri::State<'_, AppState>,
     current_index: usize,
     file_path: Option<String>,
+    paths: Option<Vec<String>>,
     width: u32,
     height: u32,
     monitor_width: f64,
     monitor_height: f64,
 ) -> Result<(), String> {
-    let (target_path, resolved_index, current_paths) = {
-        let paths = state.image_paths.read();
-        let (target, resolved_idx) = if let Some(ref fp) = file_path {
-            if paths.get(current_index).map(|p| p == fp).unwrap_or(false) {
-                (Some(fp.clone()), current_index)
-            } else {
-                // O(1) 逆引きインデックスを活用して即座にインデックスを解決（O(N) 線形探索を排除）
-                let idx = state.path_to_filtered_idx.read().get(fp).copied().unwrap_or(current_index);
-                (Some(fp.clone()), idx)
-            }
-        } else {
-            (paths.get(current_index).cloned(), current_index)
-        };
-        (target, resolved_idx, std::sync::Arc::clone(&paths))
-    };
+    let (target_path, resolved_index, current_paths, is_custom_paths) =
+        resolve_viewer_open_target(&state, current_index, file_path, paths);
 
-    let (mut win_width, mut win_height) =
-        resolve_initial_viewer_dimensions(width, height, &state, resolved_index);
+    let (mut win_width, mut win_height) = if is_custom_paths {
+        if width > 0 && height > 0 {
+            (width, height)
+        } else {
+            (0, 0)
+        }
+    } else {
+        resolve_initial_viewer_dimensions(width, height, &state, resolved_index)
+    };
 
     if win_width == 0 || win_height == 0 {
         if let Some(path) = &target_path {
@@ -621,5 +662,59 @@ mod tests {
         assert!(!state.viewer_pool_ready.load(Ordering::Acquire));
         assert!(!state.viewer_paths.read().contains_key("viewer_pool_0"));
         assert!(!state.viewer_hashes.read().contains_key("viewer_pool_0"));
+    }
+
+    #[test]
+    fn test_resolve_viewer_open_target_supports_custom_duplicate_group_paths() {
+        let state = crate::create_test_app_state("C:\\folder_a");
+        *state.image_paths.write() = Arc::new(vec!["C:\\folder_a\\other.png".to_string()]);
+        state
+            .path_to_filtered_idx
+            .write()
+            .insert("C:\\folder_a\\other.png".to_string(), 0);
+
+        let dup_paths = vec![
+            "D:\\dup1\\pic.png".to_string(),
+            "E:\\dup2\\pic_copy.png".to_string(),
+        ];
+
+        // 1. カスタムパス一覧（重複グループ）が指定された場合はその一覧と一致インデックスを返す
+        let (target, idx, resolved_paths, is_custom) = resolve_viewer_open_target(
+            &state,
+            0,
+            Some("E:\\dup2\\pic_copy.png".to_string()),
+            Some(dup_paths.clone()),
+        );
+        assert_eq!(target.as_deref(), Some("E:\\dup2\\pic_copy.png"));
+        assert_eq!(idx, 1);
+        assert_eq!(resolved_paths.as_ref(), &dup_paths);
+        assert!(is_custom);
+
+        // 2. override_paths 未指定かつ現在フォルダに存在しないパスは単独リストへフォールバックする
+        let (target2, idx2, resolved_paths2, is_custom2) = resolve_viewer_open_target(
+            &state,
+            0,
+            Some("F:\\outside\\standalone.png".to_string()),
+            None,
+        );
+        assert_eq!(target2.as_deref(), Some("F:\\outside\\standalone.png"));
+        assert_eq!(idx2, 0);
+        assert_eq!(
+            resolved_paths2.as_ref(),
+            &vec!["F:\\outside\\standalone.png".to_string()]
+        );
+        assert!(is_custom2);
+
+        // 3. 現在フォルダに含まれる通常ファイルは既存の state.image_paths をそのまま使う
+        let (target3, idx3, resolved_paths3, is_custom3) = resolve_viewer_open_target(
+            &state,
+            0,
+            Some("C:\\folder_a\\other.png".to_string()),
+            None,
+        );
+        assert_eq!(target3.as_deref(), Some("C:\\folder_a\\other.png"));
+        assert_eq!(idx3, 0);
+        assert_eq!(resolved_paths3.len(), 1);
+        assert!(!is_custom3);
     }
 }

@@ -682,6 +682,14 @@ body.is-resizing #tag-frequency-section {
   color: inherit;
 }
 
+.smart-folder-divider {
+  height: 1px;
+  margin: 4px 6px;
+  background-color: var(--border-color);
+  opacity: 0.5;
+  flex-shrink: 0;
+}
+
 #directories-section {
   flex: 1;
   display: flex;
@@ -823,6 +831,31 @@ body.is-resizing #tag-frequency-section {
   pointer-events: none;
   z-index: 11;
   box-sizing: border-box;
+}
+
+#center-pane.duplicates-mode::before,
+#center-pane.duplicates-mode::after {
+  display: none;
+}
+
+#center-pane.duplicates-mode > #center-top,
+#center-pane.duplicates-mode > #resizer-center,
+#center-pane.duplicates-mode > #thumbnail-controls,
+#center-pane.duplicates-mode > #center-bottom {
+  display: none;
+}
+
+#duplicates-view {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg-color);
+}
+
+#duplicates-view[hidden] {
+  display: none;
 }
 
 

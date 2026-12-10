@@ -36,7 +36,7 @@ const { LogicalSize, LogicalPosition } = tauriWindow;
  * @property {(filePath: string) => Promise<any>} parseMetadata
  * @property {(index: number) => Promise<{path: string, total: number}>} getViewerImage
  * @property {() => Promise<void>} notifyViewerPoolReady
- * @property {(data: {currentIndex: number, width: number, height: number, monitorWidth: number, monitorHeight: number}) => Promise<void>} openViewer
+ * @property {(data: {currentIndex: number, filePath?: string|null, paths?: string[], width: number, height: number, monitorWidth: number, monitorHeight: number}) => Promise<void>} openViewer
  * @property {() => Promise<boolean>} isViewerMaximized
  * @property {() => Promise<boolean>} isViewerFullscreen
  * @property {() => Promise<void>} toggleViewerFullscreen
@@ -80,6 +80,10 @@ const { LogicalSize, LogicalPosition } = tauriWindow;
  * @property {() => Promise<number>} getVideoServerPort
  * @property {() => Promise<string>} getVideoServerToken
  * @property {(filePath: string) => Promise<{data_url: string, width: number, height: number, header_bytes: number, payload_bytes: number, total_bytes: number, total_pixels: number, image_total_pixels: number, coverage_percent: number, occupied_columns: number}|null>} getAlphaOverlayImage
+ * @property {() => Promise<{scanId: number, cancelled: boolean, totalCandidates: number, hashedCount: number, cachedCount: number, skippedMissingCount: number, ignoredGroupCount: number, groups: Array<any>}>} findExactDuplicates
+ * @property {() => Promise<void>} cancelDuplicateScan
+ * @property {(callback: (payload: {scanId: number, processed: number, total: number, phase: string}) => void) => void} onDuplicateScanProgress
+ * @property {(mode: string, groupSignature: string|null, memberPaths?: string[]|null) => Promise<string>} ignoreDuplicateGroup
  */
 /**
  * @description
@@ -655,6 +659,23 @@ window.veloceAPI = {
    * メタデータキャッシュをクリア
    */
   clearMetadataCache: (filePaths) => invoke('clear_metadata_cache', { filePaths }),
+  /**
+   * ライブラリ全体の完全一致重複ファイルを検出する。
+   */
+  findExactDuplicates: () => invoke('find_exact_duplicates'),
+  /**
+   * 進行中の重複ファイル検出をキャンセルする。
+   */
+  cancelDuplicateScan: () => invoke('cancel_duplicate_scan'),
+  /**
+   * 重複ファイル検出の進捗イベントを購読する。
+   */
+  onDuplicateScanProgress: (callback) => listen('duplicate-scan-progress', (event) => callback(event.payload)),
+  /**
+   * 指定した重複グループを dup_ignored に登録する。
+   */
+  ignoreDuplicateGroup: (mode, groupSignature, memberPaths = null) =>
+    invoke('ignore_duplicate_group', { mode, groupSignature, memberPaths }),
   /**
    * フォルダ選択ダイアログを開きます。
    * @returns {Promise<string|null>} 選択されたフォルダパス

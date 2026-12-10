@@ -23,15 +23,34 @@
     constructor() {
       this._cache = {};
       this._initialized = false;
+      this._initFailed = false;
+      this._initPromise = null;
       this._pendingWrites = new Map();
       this._debounceTimer = null;
       this._api = null;
     }
 
     /**
+     * 設定ストアの初期化が完了しているかを返す。
+     * @returns {boolean}
+     */
+    isInitialized() {
+      return this._initialized === true;
+    }
+
+    /**
+     * 設定ストアの DB 読み込みが失敗したかを返す。
+     * @returns {boolean}
+     */
+    didInitFail() {
+      return this._initFailed === true;
+    }
+
+    /**
      * 設定ストアの初期化
      * 起動時に localStorage 内のエントリを収集し、Rust側の initSettings を通じて
      * 4条件に基づく調停・移行・ロードを行い、メモリ内キャッシュと localStorage を最新化します。
+     * 同時呼び出し時は同一の Promise を共有し、初期化競合を防止します。
      * @param {Object} [api] - veloceAPI オブジェクト（省略時は window.veloceAPI を使用）
      * @returns {Promise<Object<string, string>>}
      */
@@ -39,6 +58,25 @@
       if (this._initialized) {
         return this._cache;
       }
+      if (this._initPromise) {
+        return this._initPromise;
+      }
+      this._initPromise = this._performInit(api);
+      try {
+        return await this._initPromise;
+      } finally {
+        this._initPromise = null;
+      }
+    }
+
+    /**
+     * 設定ストア初期化の実体処理。
+     * @private
+     * @param {Object} [api]
+     * @returns {Promise<Object<string, string>>}
+     */
+    async _performInit(api) {
+      this._initFailed = false;
       this._api = api || (typeof window !== 'undefined' ? window.veloceAPI : null);
 
       // 1. localStorage からプロセス間通信用の一時キーを除外した全設定を収集
@@ -74,6 +112,7 @@
         }
       } catch (e) {
         console.error('[SettingsStore] Failed to init settings from DB, falling back to local entries:', e);
+        this._initFailed = true;
         loadedSettings = localEntries;
       }
 
@@ -138,6 +177,10 @@
      * @param {any} value - 保存する値（内部で文字列化）
      */
     setItem(key, value) {
+      // 初期化完了前に tabsState / tabsStateBackup が空状態等で上書きされるのをストレージ層でも遮断する
+      if (!this._initialized && (key === 'tabsState' || key === 'tabsStateBackup')) {
+        return;
+      }
       const strVal = String(value);
       this._cache[key] = strVal;
 
@@ -236,6 +279,8 @@
       this._cache = {};
       this._pendingWrites.clear();
       this._initialized = false;
+      this._initFailed = false;
+      this._initPromise = null;
       this._api = null;
     }
   }

@@ -23,6 +23,8 @@ import {
   initTabHandlers,
   updateCurrentTabState as syncCurrentTabState,
   saveTabsState as persistTabsState,
+  restoreTabsState,
+  isSettingsStoreReadyForTabs,
   getTabNameForPath as resolveTabName
 } from './renderer-tabs.js';
 
@@ -81,6 +83,10 @@ import {
   debouncedUpdateSmartFolderCounts,
   initSmartFolders as initSmartFolderModule
 } from './renderer-smart-folder.js';
+import {
+  createDuplicatesController,
+  DUPLICATES_VIRTUAL_PATH
+} from './renderer-duplicates.js';
 import { createTagFrequencyController } from './renderer-tag-frequency.js';
 import {
   initNav,
@@ -184,6 +190,58 @@ const contextMenuManager = new ContextMenuManager();
 window.contextMenuManager = contextMenuManager;
 const contextMenu = contextMenuManager.menuElement;
 
+const duplicatesController = createDuplicatesController({
+  showNotification,
+  onSelectMember: async (member) => {
+    if (!member || !member.path) return;
+    if (!window.veloceAPI || typeof window.veloceAPI.getFullMetadataBatch !== 'function') return;
+    try {
+      const results = await window.veloceAPI.getFullMetadataBatch([member.path]);
+      const meta = Array.isArray(results) && results[0] ? results[0] : null;
+      renderMetadata({
+        name: member.name,
+        path: member.path,
+        size: member.size,
+        mtime: member.mtime,
+        width: (meta && meta.width) || member.width || 0,
+        height: (meta && meta.height) || member.height || 0,
+        prompt: (meta && meta.prompt) || '',
+        negativePrompt: (meta && meta.negativePrompt) || '',
+        params: (meta && meta.params) || {},
+        source: (meta && meta.source) || '',
+        metadataSource: (meta && meta.metadataSource) || ''
+      });
+    } catch (_) {}
+  }
+});
+
+/**
+ * 固定項目「重複ファイル」を開き、アクティブタブを仮想パスへ切り替えて検出を実行する。
+ * @param {{ rescan?: boolean }} [options={}]
+ */
+function openDuplicatesView(options = {}) {
+  const rescan = options.rescan !== false;
+  const activeTab = appState.tabs && appState.tabs[appState.activeTabIndex];
+  if (activeTab) {
+    activeTab.path = DUPLICATES_VIRTUAL_PATH;
+    activeTab.name = getTabNameForPath(DUPLICATES_VIRTUAL_PATH);
+    activeTab.scrollTop = 0;
+  }
+  appState.currentDirectory = DUPLICATES_VIRTUAL_PATH;
+  setSetting('currentDirectory', appState.currentDirectory);
+  appState.totalCount = 0;
+  appState.selection.clear();
+  appState.selectedIndex = -1;
+  uiManager.updateSelectionUI();
+  clearMetadataUI();
+  uiManager.renderTabs();
+  saveTabsState();
+  appState.pushHistory(DUPLICATES_VIRTUAL_PATH);
+  updateNavButtons();
+  renderAddressBar();
+  duplicatesController.enter({ rescan });
+}
+
 // ナビゲーション連携コールバックの即時初期化
 initNav({
   refreshFileList,
@@ -215,6 +273,25 @@ async function refreshFileList(showToast = false) {
 
   // 画面切り替え時に表示されたままのツールチップを強制消去
   uiManager.hideCustomTooltip();
+
+  // 仮想パス「重複ファイル」への遷移・再読み込み時は通常ディレクトリ読み込みを行わず重複検出ビューへ切り替える
+  if (appState.currentDirectory.startsWith('duplicates://')) {
+    appState.totalCount = 0;
+    appState.selection.clear();
+    appState.selectedIndex = -1;
+    cleanupContext();
+    appState.thumbnailTotalRequested = 0;
+    appState.thumbnailCompleted = 0;
+    uiManager.dismissToast('thumbnail-progress');
+    clearMetadataUI();
+    appState.pushHistory(appState.currentDirectory);
+    updateNavButtons();
+    renderAddressBar();
+    await duplicatesController.enter({ rescan: true });
+    return;
+  }
+
+  duplicatesController.leave();
 
   if (showToast) {
     uiManager.showToast('フォルダを読み込み中', 0, 'dir-load-progress', 'info');
@@ -765,13 +842,16 @@ function updateCurrentTabState() {
  * タブの状態をローカルストレージに保存します。
  */
 function saveTabsState() {
-  persistTabsState(appState, uiManager);
+  return persistTabsState(appState, uiManager);
 }
 
 /**
  * パスからタブの表示名を取得します。
  */
 function getTabNameForPath(path) {
+  if (path.startsWith('duplicates://')) {
+    return '重複ファイル';
+  }
   if (path.startsWith('smart://')) {
     const id = path.replace('smart://', '');
     const sf = appState.smartFolders?.find(f => f.id === id);
@@ -1332,7 +1412,7 @@ const menuCopyPath = createMenuItem('パスをコピー', UIManager.ICONS.CLIPBO
   if (contextMenu.targetFolder && contextMenu.targetFolder.path) {
     textToCopy = contextMenu.targetFolder.path;
   }
-  if (textToCopy && !textToCopy.startsWith('smart://')) {
+  if (textToCopy && !textToCopy.startsWith('smart://') && !textToCopy.startsWith('duplicates://')) {
     try {
       await navigator.clipboard.writeText(textToCopy);
       showNotification('パスをコピーしました', 'success');
@@ -1817,11 +1897,11 @@ window.addEventListener('resize', debounce(() => {
 }, 500));
 
 window.addEventListener('beforeunload', () => {
-  if (getSetting('mainWinMaximized') !== 'true') {
+  if (isSettingsStoreReadyForTabs() && getSetting('mainWinMaximized') !== 'true') {
     setSetting('mainWinX', window.screenX);
     setSetting('mainWinY', window.screenY);
   }
-  saveTabsState(); // アプリ終了時にも状態を保存する
+  saveTabsState(); // タブ復元完了済みかつ上書き許可時のみ終了時状態を保存する
 });
 
 const fileTableHead = document.querySelector('#file-table thead') || document.getElementById('file-table');
@@ -2276,11 +2356,11 @@ document.addEventListener('contextmenu', (e) => {
 // ============================================================================
 
 window.addEventListener('DOMContentLoaded', async () => {
-  // SQLite設定DBを起動時4条件に基づいて初期化・調停
+  // 1. SQLite設定DBを起動時4条件に基づいて初期化・調停（すべての設定・タブ復元の前提）
   if (window.SettingsStore) {
     try {
       await window.SettingsStore.init(window.veloceAPI);
-      // DBから読み込まれた真実の設定データでスマートフォルダおよびお気に入りを同期更新
+      // DBから読み込まれた真実の設定データでスマートフォルダ・お気に入り・ソート設定を同期更新
       appState.smartFolders = SmartFolderStore.load(true);
       const savedFavs = getSetting('favorites');
       if (savedFavs) {
@@ -2288,14 +2368,29 @@ window.addEventListener('DOMContentLoaded', async () => {
           appState.favorites = JSON.parse(savedFavs);
         } catch (_) {}
       }
+      const savedSort = getSetting('currentSort');
+      if (savedSort) {
+        try {
+          appState.sortConfig = JSON.parse(savedSort);
+        } catch (e) {
+          console.error('Failed to parse saved sort:', e);
+        }
+      }
     } catch (e) {
       console.warn('[SettingsStore] Failed to initialize settings store:', e);
     }
   }
 
-  // アプリ終了時に保留中の設定を確実にSQLiteへ書き込み
+  // 2. 設定ストア初期化完了直後にタブ一覧を復元する（他の非同期初期化や操作より前に順序を保証）
+  restoreTabsState(appState, {
+    getTabNameForPath,
+    getSetting
+  });
+  uiManager.renderTabs();
+
+  // アプリ終了時に保留中の設定を確実にSQLiteへ書き込み（設定ストア初期化完了済みの場合のみ）
   window.addEventListener('beforeunload', () => {
-    if (window.SettingsStore) {
+    if (window.SettingsStore && (typeof window.SettingsStore.isInitialized !== 'function' || window.SettingsStore.isInitialized())) {
       window.SettingsStore.flush();
     }
   });
@@ -2337,7 +2432,9 @@ window.addEventListener('DOMContentLoaded', async () => {
     clearMetadataUI,
     updateNavButtons,
     updateSortIndicators,
-    renderAddressBar
+    renderAddressBar,
+    onEnterDuplicates: (opts) => duplicatesController.enter(opts),
+    onLeaveDuplicates: () => duplicatesController.leave()
   });
 
   initInspectorDelegation({ contextMenuManager });
@@ -3188,15 +3285,6 @@ window.addEventListener('DOMContentLoaded', async () => {
       .catch((err) => console.error('Failed to get data folder status:', err));
   }
 
-  const savedSort = getSetting('currentSort');
-  if (savedSort) {
-    try {
-      appState.sortConfig = JSON.parse(savedSort);
-    } catch (e) {
-      console.error('Failed to parse saved sort:', e);
-    }
-  }
-
   updateSortIndicators();
 
   await refreshTree();
@@ -3205,40 +3293,7 @@ window.addEventListener('DOMContentLoaded', async () => {
     window.veloceAPI.updateSmartFolders(SmartFolderStore.load()).catch(err => console.error("Failed to sync smart folders on init:", err));
   }
 
-  // --- 初期タブの生成と読み込み ---
-  const savedTabsState = getSetting('tabsState');
-  if (savedTabsState) {
-    try {
-      const state = JSON.parse(savedTabsState);
-      if (state.tabs && Array.isArray(state.tabs) && state.tabs.length > 0) {
-        appState.tabs = state.tabs.map(t => ({
-          ...t,
-          history: t.history || [t.path],
-          historyIndex: t.historyIndex !== undefined ? t.historyIndex : 0
-        }));
-        appState.activeTabIndex = (state.activeTabIndex >= 0 && state.activeTabIndex < state.tabs.length) ? state.activeTabIndex : 0;
-      }
-    } catch (e) {
-      console.warn('Failed to parse tabs state:', e);
-    }
-  }
-
-  if (appState.tabs.length === 0) {
-    const savedDirectory = getSetting('currentDirectory') || 'PC';
-    const initialTab = {
-      id: Date.now(),
-      path: savedDirectory,
-      name: getTabNameForPath(savedDirectory),
-      searchQuery: '',
-      sortConfig: appState.sortConfig ? JSON.parse(JSON.stringify(appState.sortConfig)) : { key: 'name', asc: true },
-      scrollTop: 0,
-      history: [savedDirectory],
-      historyIndex: 0
-    };
-    appState.tabs.push(initialTab);
-    appState.activeTabIndex = 0;
-  }
-
+  // 復元済みタブの表示・スクロール位置を最終同期
   uiManager.renderTabs();
   scrollTabIntoView();
   if (typeof requestAnimationFrame === 'function') {
@@ -3526,7 +3581,17 @@ window.addEventListener('DOMContentLoaded', async () => {
   }
   updateSortIndicators();
 
-  if (window.veloceAPI.loadDirectory) {
+  if (typeof currentTab.path === 'string' && currentTab.path.startsWith('duplicates://')) {
+    appState.currentDirectory = currentTab.path;
+    setSetting('currentDirectory', appState.currentDirectory);
+    appState.totalCount = 0;
+    uiManager.renderAll(true);
+    clearMetadataUI();
+    updateNavButtons();
+    renderAddressBar();
+    duplicatesController.enter({ rescan: true });
+    saveTabsState();
+  } else if (window.veloceAPI.loadDirectory) {
     appState.currentDirectory = currentTab.path;
     setSetting('currentDirectory', appState.currentDirectory);
     appState.totalCount = 0;
@@ -3662,7 +3727,7 @@ window.addEventListener('DOMContentLoaded', async () => {
     const handleDirChange = debounce(async () => {
       await refreshTree();
 
-      if (appState.currentDirectory) {
+      if (appState.currentDirectory && !appState.currentDirectory.startsWith('duplicates://')) {
         refreshFileList(false);
         await expandTreeToPath(appState.currentDirectory);
       }
@@ -3688,7 +3753,8 @@ function initSmartFolders() {
     getTabNameForPath,
     saveTabsState,
     refreshFileList,
-    getContextMenuManager: () => contextMenuManager
+    getContextMenuManager: () => contextMenuManager,
+    onOpenDuplicates: () => openDuplicatesView({ rescan: true })
   });
 }
 

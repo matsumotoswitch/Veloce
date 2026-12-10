@@ -12,7 +12,107 @@ import { ICON_SVGS } from './favorite-icons.js';
 import { debounce } from '../common/utils.js';
 import { setSetting } from '../common/settings-store.js';
 
-let smartFoldersDelegated = false;
+export const DUPLICATES_VIRTUAL_PATH = 'duplicates://exact';
+
+const delegatedContainers = new WeakSet();
+const delegatedSections = new WeakSet();
+let currentSmartFolderOptions = {};
+let lastDuplicatesGroupCount = null;
+let isDuplicatesSelected = false;
+
+/**
+ * 固定項目「重複ファイル」の DOM ノードを生成する。
+ * 編集・削除対象のユーザー定義スマートフォルダと区別するため `data-fixed="duplicates"` を付与し、
+ * `data-id` は設定しないことで `updateSmartFolderCountsUI` による件数上書きを回避する。
+ * @param {number|null} [groupCount=null] - 直近の検出グループ数（未検出時は null）
+ * @returns {HTMLElement}
+ */
+export function createFixedDuplicatesNode(groupCount = lastDuplicatesGroupCount) {
+  const template = document.getElementById('smart-folder-template');
+  let item;
+  let iconSpan;
+  let nameSpan;
+  let countSpan;
+
+  if (template && template.content) {
+    const clone = template.content.cloneNode(true);
+    item = clone.querySelector('.smart-folder-item');
+    iconSpan = clone.querySelector('.smart-folder-icon');
+    nameSpan = clone.querySelector('.folder-name');
+    countSpan = clone.querySelector('.smart-folder-count');
+  }
+
+  if (!item) {
+    item = document.createElement('div');
+    item.className = 'smart-folder-item';
+    iconSpan = document.createElement('span');
+    iconSpan.className = 'smart-folder-icon';
+    nameSpan = document.createElement('span');
+    nameSpan.className = 'folder-name';
+    countSpan = document.createElement('span');
+    countSpan.className = 'smart-folder-count';
+    item.appendChild(iconSpan);
+    item.appendChild(nameSpan);
+    item.appendChild(countSpan);
+  }
+
+  item.id = 'smart-folder-duplicates';
+  item.classList.add('smart-folder-fixed-item');
+  item.dataset.fixed = 'duplicates';
+  if (isDuplicatesSelected) {
+    item.classList.add('selected');
+  }
+
+  if (iconSpan) {
+    iconSpan.innerHTML = UIManager.ICONS.COPY;
+    iconSpan.className = 'smart-folder-icon icon-color-default';
+  }
+  if (nameSpan) {
+    nameSpan.textContent = '重複ファイル';
+  }
+  if (countSpan) {
+    if (typeof groupCount === 'number' && groupCount >= 0) {
+      countSpan.textContent = groupCount.toLocaleString();
+      countSpan.classList.add('show');
+    } else {
+      countSpan.textContent = '';
+      countSpan.classList.remove('show');
+    }
+  }
+
+  return item;
+}
+
+/**
+ * 固定項目「重複ファイル」のグループ件数バッジを更新する。
+ * @param {number|null} groupCount
+ */
+export function updateDuplicatesSmartFolderCountUI(groupCount) {
+  lastDuplicatesGroupCount = (typeof groupCount === 'number' && groupCount >= 0) ? groupCount : null;
+  const item = document.getElementById('smart-folder-duplicates');
+  if (!item) return;
+  const countSpan = item.querySelector('.smart-folder-count');
+  if (!countSpan) return;
+  if (lastDuplicatesGroupCount !== null) {
+    countSpan.textContent = lastDuplicatesGroupCount.toLocaleString();
+    countSpan.classList.add('show');
+  } else {
+    countSpan.textContent = '';
+    countSpan.classList.remove('show');
+  }
+}
+
+/**
+ * 固定項目「重複ファイル」の選択ハイライト状態を同期する。
+ * @param {boolean} selected
+ */
+export function setDuplicatesSmartFolderSelected(selected) {
+  isDuplicatesSelected = Boolean(selected);
+  const item = document.getElementById('smart-folder-duplicates');
+  if (item) {
+    item.classList.toggle('selected', isDuplicatesSelected);
+  }
+}
 
 /**
  * 1件のスマートフォルダ設定データからDOMノード（#smart-folder-template クローン）を生成する
@@ -90,10 +190,7 @@ export function initSmartFolders(options = {}) {
   const container = document.getElementById('smart-folders-list');
   if (!container) return;
 
-  const getTabName = options.getTabNameForPath || ((path) => path);
-  const saveTabs = options.saveTabsState || (() => {});
-  const refresh = options.refreshFileList || (() => {});
-  const getContextMenu = options.getContextMenuManager || (() => window.contextMenuManager);
+  currentSmartFolderOptions = options;
 
   const fragment = document.createDocumentFragment();
   const folders = appState.smartFolders || [];
@@ -102,25 +199,46 @@ export function initSmartFolders(options = {}) {
     fragment.appendChild(createSmartFolderNode(f));
   });
 
+  if (folders.length > 0) {
+    const divider = document.createElement('div');
+    divider.className = 'smart-folder-divider';
+    fragment.appendChild(divider);
+  }
+  fragment.appendChild(createFixedDuplicatesNode(lastDuplicatesGroupCount));
+
   // 1回のReflowでDOMツリーを更新
   container.replaceChildren(fragment);
   updateSmartFolderCountsUI();
 
-  // イベント委譲 (Event Delegation) は1回だけ設定
-  if (!smartFoldersDelegated) {
-    smartFoldersDelegated = true;
+  // イベント委譲 (Event Delegation) はコンテナ単位で1回だけ設定
+  if (!delegatedContainers.has(container)) {
+    delegatedContainers.add(container);
 
     container.addEventListener('click', async (e) => {
       const item = e.target.closest('.smart-folder-item');
       if (!item) return;
 
-      // 選択状態の更新（スマートフォルダはタブと状態が合わなくなるため選択状態を付与しない）
+      const getTabName = currentSmartFolderOptions.getTabNameForPath || ((path) => path);
+      const saveTabs = currentSmartFolderOptions.saveTabsState || (() => {});
+      const refresh = currentSmartFolderOptions.refreshFileList || (() => {});
+
+      // 選択状態の更新
       const prevSmartSelected = container.querySelector('.smart-folder-item.selected');
-      if (prevSmartSelected) prevSmartSelected.classList.remove('selected');
+      if (prevSmartSelected && prevSmartSelected !== item) {
+        prevSmartSelected.classList.remove('selected');
+      }
 
       // ツリー側の選択状態を解除
       const prevTreeSelected = document.querySelector('#dir-tree .tree-item.selected');
       if (prevTreeSelected) prevTreeSelected.classList.remove('selected');
+
+      // 固定項目「重複ファイル」クリック時
+      if (item.dataset.fixed === 'duplicates') {
+        if (typeof currentSmartFolderOptions.onOpenDuplicates === 'function') {
+          currentSmartFolderOptions.onOpenDuplicates();
+        }
+        return;
+      }
 
       const fId = item.dataset.id;
       const f = appState.smartFolders.find(x => x.id === fId);
@@ -146,36 +264,39 @@ export function initSmartFolders(options = {}) {
         }
       }
     });
+  }
 
-    const section = document.getElementById('smart-folders-section');
-    if (section) {
-      section.addEventListener('contextmenu', (e) => {
-        const cmm = getContextMenu();
-        if (!cmm) return;
+  const section = document.getElementById('smart-folders-section');
+  if (section && !delegatedSections.has(section)) {
+    delegatedSections.add(section);
+    section.addEventListener('contextmenu', (e) => {
+      const getContextMenu = currentSmartFolderOptions.getContextMenuManager || (() => window.contextMenuManager);
+      const cmm = getContextMenu();
+      if (!cmm) return;
 
-        const item = e.target.closest('.smart-folder-item');
-        if (item) {
-          // アイテム上での右クリック
-          e.preventDefault();
-          e.stopPropagation();
+      const item = e.target.closest('.smart-folder-item');
+      if (item) {
+        // 固定項目には編集・削除コンテキストメニューを表示しない
+        e.preventDefault();
+        e.stopPropagation();
+        if (item.dataset.fixed) return;
 
-          const fId = item.dataset.id;
-          const f = appState.smartFolders.find(x => x.id === fId);
-          if (!f) return;
+        const fId = item.dataset.id;
+        const f = appState.smartFolders.find(x => x.id === fId);
+        if (!f) return;
 
-          cmm.show('smart-folder', {
-            targetSmartFolderId: f.id,
-            targetFolder: { path: `smart://${f.id}`, name: f.name }
-          }, e.clientX, e.clientY);
-        } else {
-          // セクション余白での右クリック
-          e.preventDefault();
-          e.stopPropagation();
+        cmm.show('smart-folder', {
+          targetSmartFolderId: f.id,
+          targetFolder: { path: `smart://${f.id}`, name: f.name }
+        }, e.clientX, e.clientY);
+      } else {
+        // セクション余白での右クリック
+        e.preventDefault();
+        e.stopPropagation();
 
-          cmm.show('smart-folder-background', {}, e.clientX, e.clientY);
-        }
-      });
-    }
+        cmm.show('smart-folder-background', {}, e.clientX, e.clientY);
+      }
+    });
   }
 }
 

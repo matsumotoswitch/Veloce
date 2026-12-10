@@ -53,7 +53,7 @@ export function initAddressBar(callbacks = {}) {
 export function isAddressBarEditable(path) {
   if (typeof path !== 'string') return false;
   const trimmed = path.trim();
-  if (!trimmed || trimmed === 'PC' || trimmed.startsWith('smart://')) {
+  if (!trimmed || trimmed === 'PC' || trimmed.startsWith('smart://') || trimmed.startsWith('duplicates://')) {
     return false;
   }
   return true;
@@ -87,7 +87,7 @@ export function normalizeAddressBarInput(rawInput) {
     trimmed = trimmed.slice(1, -1).trim();
   }
   if (!trimmed) return '';
-  if (trimmed === 'PC' || trimmed.startsWith('smart://')) {
+  if (trimmed === 'PC' || trimmed.startsWith('smart://') || trimmed.startsWith('duplicates://')) {
     return trimmed;
   }
 
@@ -149,6 +149,10 @@ export function parsePathToSegments(rawPath, options = {}) {
     const matched = smartFolders.find(f => f && f.id === id);
     const label = (matched && matched.name) ? matched.name : 'スマートフォルダ';
     return [{ label, path: trimmed, isVirtual: true, isRoot: true }];
+  }
+
+  if (trimmed.startsWith('duplicates://')) {
+    return [{ label: '重複ファイル', path: trimmed, isVirtual: true, isRoot: true }];
   }
 
   // UNC パス (\\server\share\...)
@@ -229,6 +233,13 @@ export async function resolveAddressBarTarget(rawInput, deps = {}) {
 
   if (normalized === 'PC') {
     return { status: 'directory', targetPath: 'PC', normalizedPath: 'PC' };
+  }
+
+  if (normalized.startsWith('duplicates://')) {
+    if (normalized === 'duplicates://exact') {
+      return { status: 'directory', targetPath: normalized, normalizedPath: normalized };
+    }
+    return { status: 'not_found', targetPath: null, normalizedPath: normalized };
   }
 
   if (normalized.startsWith('smart://')) {

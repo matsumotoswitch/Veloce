@@ -22,6 +22,7 @@ use tauri::Manager;
 
 pub mod audio;
 pub mod drag_out;
+pub mod duplicates;
 pub mod smart_folder;
 pub mod metadata;
 pub mod thumbnail;
@@ -34,6 +35,7 @@ pub mod utils;
 pub mod viewer;
 
 pub use audio::*;
+pub use duplicates::*;
 pub(crate) use smart_folder::*;
 pub(crate) use metadata::*;
 pub(crate) use thumbnail::*;
@@ -71,7 +73,9 @@ pub(crate) fn init_cache_schema_ddl(conn: &rusqlite::Connection) -> Result<(), S
             mtime INTEGER DEFAULT 0,
             ctime INTEGER DEFAULT 0,
             last_accessed INTEGER,
-            metadata_source TEXT DEFAULT ''
+            metadata_source TEXT DEFAULT '',
+            content_hash INTEGER,
+            content_hash_ver INTEGER DEFAULT 0
         )",
         [],
     ).map_err(|e| e.to_string())?;
@@ -80,6 +84,16 @@ pub(crate) fn init_cache_schema_ddl(conn: &rusqlite::Connection) -> Result<(), S
         "CREATE TABLE IF NOT EXISTS ratings (
             path TEXT PRIMARY KEY,
             rating INTEGER NOT NULL
+        )",
+        [],
+    ).map_err(|e| e.to_string())?;
+
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS dup_ignored (
+            mode TEXT NOT NULL,
+            group_signature TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (mode, group_signature)
         )",
         [],
     ).map_err(|e| e.to_string())?;
@@ -95,7 +109,7 @@ pub(crate) fn init_cache_schema_ddl(conn: &rusqlite::Connection) -> Result<(), S
     let _ = conn.execute("DROP INDEX IF EXISTS idx_cache_smart_cover_v2", []);
     conn.execute("CREATE INDEX IF NOT EXISTS idx_cache_smart_cover_path_v3 ON cache (path, mtime DESC, size, ctime, width, height, hash_key, (thumbnail IS NOT NULL))", []).map_err(|e| e.to_string())?;
 
-    // マイグレーション（カラムが存在しない場合は無視される）
+    // マイグレーション（カラムが存在しない場合は追加し、既存DBの重複追加エラーは無視する）
     let _ = conn.execute("ALTER TABLE cache ADD COLUMN width INTEGER DEFAULT 0", []);
     let _ = conn.execute("ALTER TABLE cache ADD COLUMN height INTEGER DEFAULT 0", []);
     let _ = conn.execute("ALTER TABLE cache ADD COLUMN path TEXT DEFAULT ''", []);
@@ -106,6 +120,11 @@ pub(crate) fn init_cache_schema_ddl(conn: &rusqlite::Connection) -> Result<(), S
     let _ = conn.execute("ALTER TABLE cache ADD COLUMN searchable_negative_prompt TEXT DEFAULT ''", []);
     let _ = conn.execute("ALTER TABLE cache ADD COLUMN searchable_source TEXT DEFAULT ''", []);
     let _ = conn.execute("ALTER TABLE cache ADD COLUMN metadata_source TEXT DEFAULT ''", []);
+    let _ = conn.execute("ALTER TABLE cache ADD COLUMN content_hash INTEGER", []);
+    let _ = conn.execute("ALTER TABLE cache ADD COLUMN content_hash_ver INTEGER DEFAULT 0", []);
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_cache_size ON cache (size)", []).map_err(|e| e.to_string())?;
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_cache_content_hash ON cache (content_hash)", []).map_err(|e| e.to_string())?;
+    let _ = conn.execute("CREATE INDEX IF NOT EXISTS idx_dup_ignored_mode_sig ON dup_ignored (mode, group_signature)", []);
     // 過去の古い形式の metadata_source の再解析・修正は、起動時のフルテーブルスキャン（数秒のブロッキング）を
     // 回避するため、ファイルアクセス時のオンデマンド自己修復（get_full_metadata_for_path_with_stat_inner）に委譲する。
 
@@ -367,7 +386,7 @@ fn get_drives() -> Vec<String> {
 
 #[tauri::command]
 async fn path_exists(path: String) -> bool {
-    if path == "PC" || path.starts_with("smart://") {
+    if path == "PC" || path.starts_with("smart://") || path.starts_with("duplicates://") {
         return true;
     }
     tokio::task::spawn_blocking(move || {
@@ -409,7 +428,7 @@ async fn get_path_type(path: String) -> String {
 /// std::fs::read_dir と DirEntry::file_type() を使用してディレクトリのみを抽出し、
 /// 各サブフォルダに子ディレクトリが存在するか（has_children）も同時に判定する。
 fn get_subfolders_inner(dir_path: String) -> Result<Vec<models::SubfolderItem>, String> {
-    if dir_path == "PC" || dir_path.starts_with("smart://") {
+    if dir_path == "PC" || dir_path.starts_with("smart://") || dir_path.starts_with("duplicates://") {
         return Ok(Vec::new());
     }
 
@@ -4012,18 +4031,41 @@ where
     use rayon::prelude::*;
     for chunk in missing_thumbnails.chunks(32) {
         let generated_chunk: Vec<_> = chunk.par_iter().filter_map(|(hash_key, path_str, needs_update)| {
-            let generated = generate_media_thumbnail_sync(path_str);
-            generated.map(|bytes| (hash_key.clone(), bytes, *needs_update))
+            let generated = generate_media_thumbnail_with_hash_sync(path_str, None);
+            generated.map(|g| (hash_key.clone(), g.bytes, g.content_hash, g.file_size, *needs_update))
         }).collect();
 
         if !generated_chunk.is_empty() {
             if let Ok(tx) = conn.transaction() {
                 {
-                    if let Ok(mut stmt) = tx.prepare_cached(
+                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+                    let update_with_hash_sql = "UPDATE cache SET
+                        thumbnail = ?1,
+                        last_accessed = ?2,
+                        content_hash = CASE
+                            WHEN ?3 IS NOT NULL AND (COALESCE(content_hash_ver, 0) != 1 OR content_hash IS NULL OR (?4 > 0 AND size > 0 AND size != ?4))
+                            THEN ?3
+                            ELSE content_hash
+                        END,
+                        content_hash_ver = CASE
+                            WHEN ?3 IS NOT NULL AND (COALESCE(content_hash_ver, 0) != 1 OR content_hash IS NULL OR (?4 > 0 AND size > 0 AND size != ?4))
+                            THEN 1
+                            ELSE COALESCE(content_hash_ver, 0)
+                        END
+                        WHERE hash_key = ?5";
+                    if let Ok(mut stmt) = tx.prepare_cached(update_with_hash_sql) {
+                        for (hash_key, bytes, content_hash, file_size, needs_update) in &generated_chunk {
+                            let size_i64 = file_size.unwrap_or(0) as i64;
+                            if stmt.execute(rusqlite::params![bytes, now, content_hash, size_i64, hash_key]).is_ok() {
+                                if !needs_update {
+                                    fixed += 1;
+                                }
+                            }
+                        }
+                    } else if let Ok(mut stmt) = tx.prepare_cached(
                         "UPDATE cache SET thumbnail=?, last_accessed=? WHERE hash_key=?"
                     ) {
-                        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
-                        for (hash_key, bytes, needs_update) in &generated_chunk {
+                        for (hash_key, bytes, _content_hash, _file_size, needs_update) in &generated_chunk {
                             if stmt.execute(rusqlite::params![bytes, now, hash_key]).is_ok() {
                                 if !needs_update {
                                     fixed += 1;
@@ -5329,6 +5371,9 @@ fn main() {
             delete_setting,
             get_all_settings,
             metadata::get_alpha_overlay_image,
+            duplicates::find_exact_duplicates,
+            duplicates::cancel_duplicate_scan,
+            duplicates::ignore_duplicate_group,
         ])
         .run(context)
         .expect("error while running tauri application");
@@ -5358,7 +5403,9 @@ pub(crate) fn create_test_app_state(current_dir: &str) -> crate::state::AppState
                 metadata_source TEXT DEFAULT '',
                 searchable_prompt TEXT DEFAULT '',
                 searchable_negative_prompt TEXT DEFAULT '',
-                searchable_source TEXT DEFAULT ''
+                searchable_source TEXT DEFAULT '',
+                content_hash INTEGER,
+                content_hash_ver INTEGER DEFAULT 0
             )",
             [],
         )
@@ -5367,6 +5414,16 @@ pub(crate) fn create_test_app_state(current_dir: &str) -> crate::state::AppState
             "CREATE TABLE IF NOT EXISTS ratings (
                 path TEXT PRIMARY KEY,
                 rating INTEGER NOT NULL
+            )",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS dup_ignored (
+                mode TEXT NOT NULL,
+                group_signature TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (mode, group_signature)
             )",
             [],
         )

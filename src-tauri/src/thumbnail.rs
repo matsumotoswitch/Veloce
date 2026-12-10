@@ -152,6 +152,78 @@ pub(crate) fn advance_thumbnail_batch_epoch() -> u64 {
     THUMBNAIL_BATCH_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
 }
 
+/// バッチ照会で取得した `cache` テーブルの行状態（サムネイル有無および検証済み `content_hash` のメタ情報）。
+struct ThumbnailBatchCacheLookup {
+    cached_thumb_hashes: std::collections::HashSet<String>,
+    /// `content_hash_ver = 1` かつ `content_hash IS NOT NULL` の行について `hash_key -> (mtime, size)` を保持する。
+    verified_content_hashes: std::collections::HashMap<String, (u64, u64)>,
+}
+
+/// 複数の direct `hash_key` について、有効なサムネイル BLOB の有無と検証済み `content_hash` の有無を一括照会する。
+/// `content_hash` / `content_hash_ver` / `size` 列を持たない最小スキーマでは既存の `fetch_cached_thumbnail_hashes` へフォールバックする。
+fn fetch_thumbnail_batch_cache_lookup(
+    db_conn: &r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>,
+    direct_hashes: &[String],
+) -> ThumbnailBatchCacheLookup {
+    let mut lookup = ThumbnailBatchCacheLookup {
+        cached_thumb_hashes: std::collections::HashSet::new(),
+        verified_content_hashes: std::collections::HashMap::new(),
+    };
+    if direct_hashes.is_empty() {
+        return lookup;
+    }
+    let mut fallback_needed = false;
+    {
+        let Ok(conn) = db_conn.get() else {
+            return lookup;
+        };
+
+        for chunk in direct_hashes.chunks(900) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let query = format!(
+                "SELECT hash_key, (thumbnail IS NOT NULL AND length(thumbnail) > 0), COALESCE(content_hash_ver, 0), (content_hash IS NOT NULL), COALESCE(mtime, 0), COALESCE(size, 0) FROM cache WHERE hash_key IN ({})",
+                placeholders
+            );
+            match conn.prepare(&query) {
+                Ok(mut stmt) => {
+                    let params: Vec<&dyn rusqlite::ToSql> =
+                        chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+                    if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(params), |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)? != 0,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, i64>(3)? != 0,
+                            row.get::<_, i64>(4)?.max(0) as u64,
+                            row.get::<_, i64>(5)?.max(0) as u64,
+                        ))
+                    }) {
+                        for (hash, has_thumb, hash_ver, has_content_hash, row_mtime, row_size) in rows.flatten() {
+                            if has_thumb {
+                                lookup.cached_thumb_hashes.insert(hash.clone());
+                            }
+                            if hash_ver == crate::duplicates::CONTENT_HASH_VERSION && has_content_hash {
+                                lookup.verified_content_hashes.insert(hash, (row_mtime, row_size));
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    fallback_needed = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if fallback_needed {
+        lookup.cached_thumb_hashes = fetch_cached_thumbnail_hashes(db_conn, direct_hashes);
+        lookup.verified_content_hashes.clear();
+    }
+
+    lookup
+}
+
 /// 複数の direct `hash_key` について、有効なサムネイル BLOB が存在するキー集合を DB から一括取得する。
 /// SQLite のバインド変数上限を回避するため 900 件単位で `IN (...)` クエリを分割実行する。
 pub(crate) fn fetch_cached_thumbnail_hashes(
@@ -218,7 +290,9 @@ pub(crate) fn compute_thumbnail_batch(
     #[cfg(debug_assertions)]
     let t_db_lookup_start = std::time::Instant::now();
     let all_hashes: Vec<String> = items_with_hash.iter().map(|(_, _, h)| h.clone()).collect();
-    let cached_hashes = fetch_cached_thumbnail_hashes(db_conn, &all_hashes);
+    let cache_lookup = fetch_thumbnail_batch_cache_lookup(db_conn, &all_hashes);
+    let cached_hashes = cache_lookup.cached_thumb_hashes;
+    let verified_content_hashes = cache_lookup.verified_content_hashes;
     #[cfg(debug_assertions)]
     let db_lookup_ms = t_db_lookup_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -263,7 +337,23 @@ pub(crate) fn compute_thumbnail_batch(
                 );
             }
 
-            if let Some(pending) = generate_pending_thumbnail_no_clone(&file_path, mtime, Some(&hash_key)) {
+            // 既に content_hash_ver = 1 で保存済みかつ mtime が一致する行では、サイズも一致すればハッシュ再計算を省略する
+            let skip_hash_if_size_eq = verified_content_hashes
+                .get(&hash_key)
+                .and_then(|&(row_mtime, row_size)| {
+                    if row_mtime == mtime && row_size > 0 {
+                        Some(row_size)
+                    } else {
+                        None
+                    }
+                });
+
+            if let Some(pending) = generate_pending_thumbnail_no_clone_with_hash_guard(
+                &file_path,
+                mtime,
+                Some(&hash_key),
+                skip_hash_if_size_eq,
+            ) {
                 let url = build_url();
                 (
                     ThumbnailResult {
@@ -628,19 +718,52 @@ pub(crate) fn open_image_buffered(path_str: &str) -> Option<image::DynamicImage>
         .ok()
 }
 
+/// サムネイル生成結果（サムネイル画像バイト列と、フルファイル読み込み経路で同時に算出できた `xxh3_64` ハッシュ）。
+pub(crate) struct GeneratedThumbnail {
+    pub(crate) bytes: Vec<u8>,
+    /// JPEG / PNG の `std::fs::read` 経路でファイル全バイト列が既にメモリ上にある場合のみ算出する。
+    /// 動画・音声・部分読み込み経路（`open_image_buffered` 直接経路）では追加 I/O を行わず `None` を返す。
+    pub(crate) content_hash: Option<i64>,
+    /// フルファイル読み込み経路で取得済みの実ファイルバイト長。
+    pub(crate) file_size: Option<u64>,
+}
+
 /// 画像ファイルからサムネイル（最大384px）を同期生成する。
 /// JPEG 画像の場合は SIMD 最適化された zune-jpeg による生 RGB 高速展開ルートを優先し、
 /// 中間オブジェクトの複製・アロケーションを排除して fast_image_resize へ直結する。
 /// 失敗時またはその他の形式（PNG/WebP/BMP/GIF）は 64KB バッファリングを備えた open_image_buffered へ安全にフォールバックする。
 pub(crate) fn generate_image_thumbnail_sync(path_str: &str) -> Option<Vec<u8>> {
+    generate_image_thumbnail_with_hash_sync(path_str, None).map(|g| g.bytes)
+}
+
+/// 画像ファイルからサムネイルを同期生成し、JPEG / PNG の全量読み込み（`std::fs::read`）経路では
+/// 既にメモリへ読み込んだバイト列から `xxh3_64` を同時に算出して返す。
+/// `skip_hash_if_size_eq` に既存行（`content_hash_ver = 1` かつ `mtime` 一致）のサイズが渡され、
+/// 読み込んだバイト長と一致する場合はハッシュ再計算を省略する。
+pub(crate) fn generate_image_thumbnail_with_hash_sync(
+    path_str: &str,
+    skip_hash_if_size_eq: Option<u64>,
+) -> Option<GeneratedThumbnail> {
     let path = std::path::Path::new(path_str);
     let is_jpeg = path.extension()
         .and_then(|ext| ext.to_str())
         .map(|s| s.eq_ignore_ascii_case("jpg") || s.eq_ignore_ascii_case("jpeg"))
         .unwrap_or(false);
 
+    let compute_hash_from_loaded_bytes = |file_bytes: &[u8]| -> (Option<i64>, Option<u64>) {
+        let len = file_bytes.len() as u64;
+        if len == 0 {
+            return (None, None);
+        }
+        if skip_hash_if_size_eq == Some(len) {
+            return (None, Some(len));
+        }
+        (Some(xxhash_rust::xxh3::xxh3_64(file_bytes) as i64), Some(len))
+    };
+
     if is_jpeg {
         if let Ok(file_bytes) = std::fs::read(path_str) {
+            let (content_hash, file_size) = compute_hash_from_loaded_bytes(&file_bytes);
             let mut decoder = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(&file_bytes));
             if let Ok(raw_pixels) = decoder.decode() {
                 if let Some((width, height)) = decoder.dimensions() {
@@ -659,12 +782,24 @@ pub(crate) fn generate_image_thumbnail_sync(path_str: &str) -> Option<Vec<u8>> {
                         pixel_type,
                         has_alpha,
                     ) {
-                        return Some(thumb);
+                        return Some(GeneratedThumbnail {
+                            bytes: thumb,
+                            content_hash,
+                            file_size,
+                        });
                     }
                 }
             }
+            // zune-jpeg でデコードできなかった場合も、既にメモリ読込済みのハッシュを引き継いでフォールバック
+            if let Some(img) = open_image_buffered(path_str) {
+                return encode_dynamic_image_thumbnail(img).map(|bytes| GeneratedThumbnail {
+                    bytes,
+                    content_hash,
+                    file_size,
+                });
+            }
+            return None;
         }
-        // zune-jpeg でデコードできなかった場合は安全に open_image_buffered へフォールバック
     }
 
     let is_png = path.extension()
@@ -674,6 +809,7 @@ pub(crate) fn generate_image_thumbnail_sync(path_str: &str) -> Option<Vec<u8>> {
 
     if is_png {
         if let Ok(file_bytes) = std::fs::read(path_str) {
+            let (content_hash, file_size) = compute_hash_from_loaded_bytes(&file_bytes);
             let options = zune_core::options::DecoderOptions::default().png_set_strip_to_8bit(true);
             let mut decoder = zune_png::PngDecoder::new_with_options(
                 std::io::Cursor::new(&file_bytes),
@@ -697,17 +833,33 @@ pub(crate) fn generate_image_thumbnail_sync(path_str: &str) -> Option<Vec<u8>> {
                             pixel_type,
                             has_alpha,
                         ) {
-                            return Some(thumb);
+                            return Some(GeneratedThumbnail {
+                                bytes: thumb,
+                                content_hash,
+                                file_size,
+                            });
                         }
                     }
                 }
             }
+            // zune-png でデコードできなかった場合も、既にメモリ読込済みのハッシュを引き継いでフォールバック
+            if let Some(img) = open_image_buffered(path_str) {
+                return encode_dynamic_image_thumbnail(img).map(|bytes| GeneratedThumbnail {
+                    bytes,
+                    content_hash,
+                    file_size,
+                });
+            }
+            return None;
         }
-        // zune-png でデコードできなかった場合は安全に open_image_buffered へフォールバック
     }
 
     if let Some(img) = open_image_buffered(path_str) {
-        return encode_dynamic_image_thumbnail(img);
+        return encode_dynamic_image_thumbnail(img).map(|bytes| GeneratedThumbnail {
+            bytes,
+            content_hash: None,
+            file_size: None,
+        });
     }
 
     None
@@ -746,7 +898,17 @@ pub(crate) fn generate_audio_thumbnail_sync(path_str: &str) -> Option<Vec<u8>> {
 }
 
 /// メディア種別（動画・音声・静止画）に応じた同期サムネイル生成ディスパッチャ
+#[allow(dead_code)]
 pub(crate) fn generate_media_thumbnail_sync(file_path: &str) -> Option<Vec<u8>> {
+    generate_media_thumbnail_with_hash_sync(file_path, None).map(|g| g.bytes)
+}
+
+/// メディア種別に応じた同期サムネイル生成ディスパッチャ（JPEG / PNG 全量読み込み時の `xxh3_64` ハッシュ同梱版）。
+/// 動画・音声等ファイル全体を読み込まない経路では追加読み込みを行わず `content_hash: None` を返す。
+pub(crate) fn generate_media_thumbnail_with_hash_sync(
+    file_path: &str,
+    skip_hash_if_size_eq: Option<u64>,
+) -> Option<GeneratedThumbnail> {
     let lower_path = file_path.to_lowercase();
     let is_video = lower_path.ends_with(".mp4")
         || lower_path.ends_with(".webm")
@@ -754,11 +916,19 @@ pub(crate) fn generate_media_thumbnail_sync(file_path: &str) -> Option<Vec<u8>> 
         || lower_path.ends_with(".mkv");
 
     if is_video {
-        generate_video_thumbnail_sync(file_path)
+        generate_video_thumbnail_sync(file_path).map(|bytes| GeneratedThumbnail {
+            bytes,
+            content_hash: None,
+            file_size: None,
+        })
     } else if crate::audio::is_audio_path(file_path) {
-        generate_audio_thumbnail_sync(file_path)
+        generate_audio_thumbnail_sync(file_path).map(|bytes| GeneratedThumbnail {
+            bytes,
+            content_hash: None,
+            file_size: None,
+        })
     } else {
-        generate_image_thumbnail_sync(file_path)
+        generate_image_thumbnail_with_hash_sync(file_path, skip_hash_if_size_eq)
     }
 }
 
@@ -975,10 +1145,24 @@ pub(crate) struct PendingThumbnailWrite {
     mtime: u64,
     bytes: Vec<u8>,
     now: i64,
+    /// フルファイル読み込み経路（JPEG / PNG の `std::fs::read`）で算出された `xxh3_64` ハッシュ。
+    content_hash: Option<i64>,
+    /// フルファイル読み込み経路で取得した実ファイルサイズ（バイト）。
+    file_size: Option<u64>,
+}
+
+/// SQLite の列未定義エラー（旧スキーマ・最小テストスキーマ）かを判定する。
+/// SELECT 系は `"no such column"`、INSERT 系は `"has no column named"` を返すため両方に対応する。
+fn is_missing_column_sqlite_error(err: &rusqlite::Error) -> bool {
+    let msg = err.to_string();
+    msg.contains("no such column") || msg.contains("has no column named")
 }
 
 /// 複数の新規生成サムネイルを単一のSQLiteトランザクションで一括保存する。
-/// 並列生成スレッドからの個別オートコミットによるWriterロック競合を排除する。
+/// 並列生成スレッドからの個別オートコミットによるWriterロック競合を排除しつつ、
+/// 同時に算出できた `content_hash` / `content_hash_ver = 1` を同一トランザクションで永続化する。
+/// `content_hash` 関連列が存在しない最小スキーマでは既存 5 列 SQL へ安全にフォールバックし、
+/// サムネイル保存および `commit_failed` 判定の既存挙動を維持する。
 pub(crate) fn commit_pending_thumbnails_batch(
     db_conn: &r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>,
     pending_writes: &[PendingThumbnailWrite],
@@ -987,7 +1171,38 @@ pub(crate) fn commit_pending_thumbnails_batch(
         return Ok(0);
     }
     let mut conn = db_conn.get().map_err(|_| rusqlite::Error::InvalidQuery)?;
-    let sql = "INSERT INTO cache (hash_key, thumbnail, path, mtime, last_accessed) VALUES (?, ?, ?, ?, ?)
+    let sql_with_hash = "INSERT INTO cache (hash_key, thumbnail, path, mtime, last_accessed, size, content_hash, content_hash_ver)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, CASE WHEN ?7 IS NOT NULL THEN 1 ELSE 0 END)
+         ON CONFLICT(hash_key) DO UPDATE SET
+             thumbnail = excluded.thumbnail,
+             path = excluded.path,
+             mtime = CASE WHEN excluded.mtime > 0 THEN excluded.mtime ELSE cache.mtime END,
+             last_accessed = excluded.last_accessed,
+             size = CASE
+                 WHEN excluded.size > 0 AND (cache.size IS NULL OR cache.size = 0 OR cache.size != excluded.size)
+                 THEN excluded.size
+                 ELSE cache.size
+             END,
+             content_hash = CASE
+                 WHEN excluded.content_hash IS NOT NULL AND (
+                     COALESCE(cache.content_hash_ver, 0) != 1
+                     OR cache.content_hash IS NULL
+                     OR (excluded.mtime > 0 AND cache.mtime != excluded.mtime)
+                     OR (excluded.size > 0 AND cache.size > 0 AND cache.size != excluded.size)
+                 ) THEN excluded.content_hash
+                 ELSE cache.content_hash
+             END,
+             content_hash_ver = CASE
+                 WHEN excluded.content_hash IS NOT NULL AND (
+                     COALESCE(cache.content_hash_ver, 0) != 1
+                     OR cache.content_hash IS NULL
+                     OR (excluded.mtime > 0 AND cache.mtime != excluded.mtime)
+                     OR (excluded.size > 0 AND cache.size > 0 AND cache.size != excluded.size)
+                 ) THEN 1
+                 ELSE COALESCE(cache.content_hash_ver, 0)
+             END";
+
+    let sql_fallback = "INSERT INTO cache (hash_key, thumbnail, path, mtime, last_accessed) VALUES (?, ?, ?, ?, ?)
          ON CONFLICT(hash_key) DO UPDATE SET
              thumbnail = excluded.thumbnail,
              path = excluded.path,
@@ -996,18 +1211,60 @@ pub(crate) fn commit_pending_thumbnails_batch(
 
     if pending_writes.len() == 1 {
         let p = &pending_writes[0];
-        conn.execute(
-            sql,
-            rusqlite::params![p.hash_key, p.bytes, p.clean_path, p.mtime as i64, p.now],
-        )?;
+        let size_i64 = p.file_size.unwrap_or(0) as i64;
+        match conn.prepare_cached(sql_with_hash) {
+            Ok(mut stmt) => {
+                stmt.execute(rusqlite::params![
+                    p.hash_key,
+                    p.bytes,
+                    p.clean_path,
+                    p.mtime as i64,
+                    p.now,
+                    size_i64,
+                    p.content_hash,
+                ])?;
+            }
+            Err(err) if is_missing_column_sqlite_error(&err) => {
+                conn.execute(
+                    sql_fallback,
+                    rusqlite::params![p.hash_key, p.bytes, p.clean_path, p.mtime as i64, p.now],
+                )?;
+            }
+            Err(err) => return Err(err),
+        }
         return Ok(1);
     }
 
     let tx = conn.transaction()?;
     {
-        let mut stmt = tx.prepare_cached(sql)?;
-        for p in pending_writes {
-            stmt.execute(rusqlite::params![p.hash_key, p.bytes, p.clean_path, p.mtime as i64, p.now])?;
+        match tx.prepare_cached(sql_with_hash) {
+            Ok(mut stmt) => {
+                for p in pending_writes {
+                    let size_i64 = p.file_size.unwrap_or(0) as i64;
+                    stmt.execute(rusqlite::params![
+                        p.hash_key,
+                        p.bytes,
+                        p.clean_path,
+                        p.mtime as i64,
+                        p.now,
+                        size_i64,
+                        p.content_hash,
+                    ])?;
+                }
+            }
+            Err(err) if is_missing_column_sqlite_error(&err) => {
+                let mut stmt = tx.prepare_cached(sql_fallback)?;
+                for p in pending_writes {
+                    stmt.execute(rusqlite::params![
+                        p.hash_key,
+                        p.bytes,
+                        p.clean_path,
+                        p.mtime as i64,
+                        p.now,
+                    ])?;
+                }
+            }
+            Err(err) => return Err(err),
         }
     }
     tx.commit()?;
@@ -1059,15 +1316,26 @@ pub(crate) fn thumbnail_cache_exists(
     false
 }
 
-/// サムネイルを同期生成し、生成したバイト列を複製せずに `PendingThumbnailWrite` へムーブして返す。
+/// サムネイルを同期生成し、生成したバイト列と算出済みハッシュを複製せずに `PendingThumbnailWrite` へムーブして返す。
 /// 生成失敗時または空バイト時は `None` を返す。
 fn generate_pending_thumbnail_no_clone(
     file_path: &str,
     mtime: u64,
     direct_hash: Option<&str>,
 ) -> Option<PendingThumbnailWrite> {
-    let bytes = generate_media_thumbnail_sync(file_path)?;
-    if bytes.is_empty() {
+    generate_pending_thumbnail_no_clone_with_hash_guard(file_path, mtime, direct_hash, None)
+}
+
+/// 既存行の検証済み `content_hash` サイズ情報を考慮してサムネイルとハッシュを生成し、
+/// 複製なしで `PendingThumbnailWrite` を構築する。
+fn generate_pending_thumbnail_no_clone_with_hash_guard(
+    file_path: &str,
+    mtime: u64,
+    direct_hash: Option<&str>,
+    skip_hash_if_size_eq: Option<u64>,
+) -> Option<PendingThumbnailWrite> {
+    let generated = generate_media_thumbnail_with_hash_sync(file_path, skip_hash_if_size_eq)?;
+    if generated.bytes.is_empty() {
         return None;
     }
 
@@ -1085,8 +1353,10 @@ fn generate_pending_thumbnail_no_clone(
         hash_key,
         clean_path,
         mtime,
-        bytes,
+        bytes: generated.bytes,
         now,
+        content_hash: generated.content_hash,
+        file_size: generated.file_size,
     })
 }
 
@@ -1098,6 +1368,8 @@ pub(crate) fn generate_thumbnail_compute_only(
     direct_hash: Option<&str>,
     db_conn: &r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>,
 ) -> (Vec<u8>, Option<PendingThumbnailWrite>) {
+    let mut skip_hash_if_size_eq: Option<u64> = None;
+
     if let Ok(conn) = db_conn.get() {
         // 1. direct_hash が指定されていれば最優先で直撃取得
         if let Some(hash) = direct_hash {
@@ -1127,10 +1399,40 @@ pub(crate) fn generate_thumbnail_compute_only(
                     }
                 }
             }
+
+            // サムネイル未生成行でも既に content_hash_ver = 1 かつ mtime 一致で保存済みなら再計算を省略する
+            let target_hash = direct_hash
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&hash_norm);
+            if let Ok(mut stmt) = conn.prepare_cached(
+                "SELECT COALESCE(content_hash_ver, 0), (content_hash IS NOT NULL), COALESCE(mtime, 0), COALESCE(size, 0) FROM cache WHERE hash_key = ?",
+            ) {
+                if let Ok((ver, has_hash, row_mtime, row_size)) = stmt.query_row([target_hash], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)? != 0,
+                        row.get::<_, i64>(2)?.max(0) as u64,
+                        row.get::<_, i64>(3)?.max(0) as u64,
+                    ))
+                }) {
+                    if ver == crate::duplicates::CONTENT_HASH_VERSION
+                        && has_hash
+                        && row_mtime == mtime
+                        && row_size > 0
+                    {
+                        skip_hash_if_size_eq = Some(row_size);
+                    }
+                }
+            }
         }
     }
 
-    if let Some(pending) = generate_pending_thumbnail_no_clone(file_path, mtime, direct_hash) {
+    if let Some(pending) = generate_pending_thumbnail_no_clone_with_hash_guard(
+        file_path,
+        mtime,
+        direct_hash,
+        skip_hash_if_size_eq,
+    ) {
         let bytes = pending.bytes.clone();
         (bytes, Some(pending))
     } else {
@@ -2428,6 +2730,8 @@ mod tests {
             mtime: 12345,
             bytes: vec![1, 2, 3],
             now: 100,
+            content_hash: None,
+            file_size: None,
         };
 
         // 1. 新規単体 INSERT で mtime が保存されること
@@ -2451,6 +2755,8 @@ mod tests {
             mtime: 0,
             bytes: vec![4, 5, 6],
             now: 200,
+            content_hash: None,
+            file_size: None,
         };
         commit_pending_thumbnails_batch(&pool, &[entry_conflict_zero]).unwrap();
         {
@@ -2471,6 +2777,8 @@ mod tests {
             mtime: 67890,
             bytes: vec![7, 8, 9],
             now: 300,
+            content_hash: None,
+            file_size: None,
         };
         // 一括経路（2件以上）でもテスト
         let entry2 = PendingThumbnailWrite {
@@ -2479,6 +2787,8 @@ mod tests {
             mtime: 99999,
             bytes: vec![10],
             now: 300,
+            content_hash: None,
+            file_size: None,
         };
         let count_batch = commit_pending_thumbnails_batch(&pool, &[entry_conflict_update, entry2]).unwrap();
         assert_eq!(count_batch, 2);
@@ -2983,6 +3293,225 @@ mod tests {
         assert!(r_fresh.url.is_empty(), "保存失敗時は URL を返さないこと");
         assert!(r_fresh.commit_failed, "保存失敗フラグ commit_failed が true になること");
         assert!(!r_fresh.cancelled);
+    }
+
+    #[test]
+    fn test_thumbnail_generation_saves_xxh3_content_hash_for_png_and_jpeg_and_accelerates_duplicates() {
+        use image::{Rgb, RgbImage};
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let png_a = temp_dir.path().join("dup_a.png");
+        let png_b = temp_dir.path().join("dup_b.png");
+        let jpg_c = temp_dir.path().join("photo_c.jpg");
+
+        let img_png = RgbImage::from_fn(32, 24, |x, y| Rgb([(x * 7) as u8, (y * 9) as u8, 128]));
+        img_png.save(&png_a).unwrap();
+        std::fs::copy(&png_a, &png_b).unwrap();
+
+        let img_jpg = RgbImage::from_fn(40, 30, |x, y| Rgb([(x * 5) as u8, 80, (y * 6) as u8]));
+        img_jpg.save(&jpg_c).unwrap();
+
+        let read_mtime = |p: &std::path::Path| -> u64 {
+            std::fs::metadata(p)
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+        };
+
+        let m_a = read_mtime(&png_a);
+        let m_b = read_mtime(&png_b);
+        let m_c = read_mtime(&jpg_c);
+        let p_a = png_a.to_string_lossy().to_string();
+        let p_b = png_b.to_string_lossy().to_string();
+        let p_c = jpg_c.to_string_lossy().to_string();
+
+        let pool = r2d2::Pool::builder()
+            .max_size(1)
+            .build(r2d2_sqlite::SqliteConnectionManager::memory())
+            .unwrap();
+        {
+            let conn = pool.get().unwrap();
+            crate::init_cache_schema_ddl(&conn).unwrap();
+        }
+
+        // バッチ経路で PNG 2 件のサムネイルを生成
+        let batch_results = compute_thumbnail_batch(
+            vec![(p_a.clone(), m_a), (p_b.clone(), m_b)],
+            &pool,
+            12345,
+            "tok",
+            &|| false,
+        );
+        assert_eq!(batch_results.len(), 2);
+        assert!(batch_results.iter().all(|r| !r.url.is_empty() && !r.commit_failed));
+
+        // 単体経路で JPEG 1 件のサムネイルを生成
+        let jpg_thumb = generate_thumbnail_inner(&p_c, m_c, &pool);
+        assert!(!jpg_thumb.is_empty());
+
+        let expected_png_hash = crate::duplicates::compute_file_xxh3_64(&png_a).unwrap();
+        let expected_jpg_hash = crate::duplicates::compute_file_xxh3_64(&jpg_c).unwrap();
+
+        {
+            let conn = pool.get().unwrap();
+            for (path_str, expected_hash, expected_size) in [
+                (&p_a, expected_png_hash, std::fs::metadata(&png_a).unwrap().len()),
+                (&p_b, expected_png_hash, std::fs::metadata(&png_b).unwrap().len()),
+                (&p_c, expected_jpg_hash, std::fs::metadata(&jpg_c).unwrap().len()),
+            ] {
+                let (stored_hash, stored_ver, stored_size): (Option<i64>, i64, i64) = conn
+                    .query_row(
+                        "SELECT content_hash, COALESCE(content_hash_ver, 0), COALESCE(size, 0) FROM cache WHERE path = ?1",
+                        [path_str],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .unwrap();
+                assert_eq!(stored_ver, crate::duplicates::CONTENT_HASH_VERSION, "content_hash_ver = 1 が保存されること: {}", path_str);
+                assert_eq!(stored_hash.map(|v| v as u64), Some(expected_hash), "保存された content_hash が実ファイルの xxh3_64 と一致すること: {}", path_str);
+                assert_eq!(stored_size as u64, expected_size);
+            }
+        }
+
+        // サムネイル生成直後に重複検索を実行すると、再ハッシュなし（hashed_count = 0）で重複ペアを検出できること
+        let dup_res = crate::duplicates::find_exact_duplicates_inner(&pool, 1, || true, |_| {}).unwrap();
+        assert_eq!(dup_res.total_candidates, 2);
+        assert_eq!(dup_res.hashed_count, 0, "サムネイル作成時に保存済みの content_hash が再利用されること");
+        assert_eq!(dup_res.cached_count, 2);
+        assert_eq!(dup_res.groups.len(), 1);
+        assert_eq!(dup_res.groups[0].members.len(), 2);
+    }
+
+    #[test]
+    fn test_thumbnail_generation_preserves_verified_content_hash_and_updates_on_change() {
+        use image::{Rgb, RgbImage};
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let png_path = temp_dir.path().join("target.png");
+        let img1 = RgbImage::from_fn(24, 24, |x, y| Rgb([(x * 8) as u8, (y * 8) as u8, 10]));
+        img1.save(&png_path).unwrap();
+
+        let p_str = png_path.to_string_lossy().to_string();
+        let clean_path = normalize_unc_path(&p_str).into_owned();
+        let size1 = std::fs::metadata(&png_path).unwrap().len();
+        let mtime1: u64 = 1_700_000_000_000;
+        let hk1 = crate::utils::hash_path_mtime_hex(&clean_path, mtime1);
+
+        let pool = r2d2::Pool::builder()
+            .max_size(1)
+            .build(r2d2_sqlite::SqliteConnectionManager::memory())
+            .unwrap();
+        {
+            let conn = pool.get().unwrap();
+            crate::init_cache_schema_ddl(&conn).unwrap();
+            // 既に content_hash_ver = 1 が保存済み（サムネイルのみ未生成）の行を用意
+            conn.execute(
+                "INSERT INTO cache (hash_key, path, size, mtime, content_hash, content_hash_ver)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 1)",
+                rusqlite::params![&hk1, &clean_path, size1 as i64, mtime1 as i64, 777_777_i64],
+            )
+            .unwrap();
+        }
+
+        // 1. size / mtime が一致する既存 content_hash_ver = 1 行はサムネイル生成時もハッシュを上書きしないこと
+        let res1 = compute_thumbnail_batch(vec![(p_str.clone(), mtime1)], &pool, 12345, "tok", &|| false);
+        assert_eq!(res1.len(), 1);
+        assert!(!res1[0].url.is_empty());
+        {
+            let conn = pool.get().unwrap();
+            let (stored_hash, stored_ver, has_thumb): (Option<i64>, i64, bool) = conn
+                .query_row(
+                    "SELECT content_hash, content_hash_ver, (thumbnail IS NOT NULL) FROM cache WHERE hash_key = ?1",
+                    [&hk1],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert!(has_thumb);
+            assert_eq!(stored_ver, 1);
+            assert_eq!(stored_hash, Some(777_777_i64), "未変更かつ検証済みの content_hash は上書きされないこと");
+        }
+
+        // 2. ファイル内容（サイズ・mtime）が変化して再生成された場合は新しい xxh3_64 で更新されること
+        let img2 = RgbImage::from_fn(48, 36, |x, y| Rgb([200, (x * 4) as u8, (y * 5) as u8]));
+        img2.save(&png_path).unwrap();
+        let expected_new_hash = crate::duplicates::compute_file_xxh3_64(&png_path).unwrap();
+        let size2 = std::fs::metadata(&png_path).unwrap().len();
+        assert_ne!(size1, size2);
+
+        // 同一 hash_key 上でサイズが変わったケース（サムネイル再生成）
+        {
+            let conn = pool.get().unwrap();
+            conn.execute("UPDATE cache SET thumbnail = NULL WHERE hash_key = ?1", [&hk1]).unwrap();
+        }
+        let res2 = compute_thumbnail_batch(vec![(p_str.clone(), mtime1)], &pool, 12345, "tok", &|| false);
+        assert!(!res2[0].url.is_empty());
+        {
+            let conn = pool.get().unwrap();
+            let (stored_hash, stored_ver, stored_size): (Option<i64>, i64, i64) = conn
+                .query_row(
+                    "SELECT content_hash, content_hash_ver, size FROM cache WHERE hash_key = ?1",
+                    [&hk1],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(stored_ver, 1);
+            assert_eq!(stored_hash.map(|v| v as u64), Some(expected_new_hash));
+            assert_eq!(stored_size as u64, size2);
+        }
+
+        // mtime 変化による新規 hash_key 再生成ケース
+        let mtime2 = mtime1 + 5000;
+        let hk2 = crate::utils::hash_path_mtime_hex(&clean_path, mtime2);
+        let res3 = compute_thumbnail_batch(vec![(p_str.clone(), mtime2)], &pool, 12345, "tok", &|| false);
+        assert!(!res3[0].url.is_empty());
+        {
+            let conn = pool.get().unwrap();
+            let (stored_hash, stored_ver): (Option<i64>, i64) = conn
+                .query_row(
+                    "SELECT content_hash, content_hash_ver FROM cache WHERE hash_key = ?1",
+                    [&hk2],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(stored_ver, 1);
+            assert_eq!(stored_hash.map(|v| v as u64), Some(expected_new_hash));
+        }
+    }
+
+    #[test]
+    fn test_thumbnail_generation_leaves_content_hash_empty_for_non_full_read_format() {
+        use image::{Rgb, RgbImage};
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let bmp_path = temp_dir.path().join("sample.bmp");
+        let img = RgbImage::from_fn(20, 20, |x, y| Rgb([(x * 10) as u8, (y * 10) as u8, 200]));
+        img.save(&bmp_path).unwrap();
+        let p_str = bmp_path.to_string_lossy().to_string();
+
+        let pool = r2d2::Pool::builder()
+            .max_size(1)
+            .build(r2d2_sqlite::SqliteConnectionManager::memory())
+            .unwrap();
+        {
+            let conn = pool.get().unwrap();
+            crate::init_cache_schema_ddl(&conn).unwrap();
+        }
+
+        let thumb = generate_thumbnail_inner(&p_str, 1_700_000_000_000, &pool);
+        assert!(!thumb.is_empty(), "BMP サムネイル自体は正常に生成・保存されること");
+
+        let conn = pool.get().unwrap();
+        let (stored_hash, stored_ver): (Option<i64>, i64) = conn
+            .query_row(
+                "SELECT content_hash, COALESCE(content_hash_ver, 0) FROM cache WHERE path = ?1",
+                [&p_str],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stored_hash, None, "全量読み込みを行わない経路では無理にハッシュ計算しないこと");
+        assert_eq!(stored_ver, 0);
     }
 
 }

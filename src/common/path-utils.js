@@ -23,7 +23,7 @@ export function validateFilename(name, targetType = '名前') {
  * @returns {Promise<boolean>}
  */
 export async function checkPathExists(path) {
-  if (!path || path === 'PC') return true;
+  if (!path || path === 'PC' || path.startsWith('duplicates://')) return true;
   if (!window.veloceAPI?.pathExists) return true;
   try {
     return await window.veloceAPI.pathExists(path);
@@ -49,7 +49,7 @@ export async function checkPathExists(path) {
 export function getParentDirectory(path) {
   if (typeof path !== 'string') return null;
   const raw = path.trim();
-  if (!raw || raw === 'PC' || raw.startsWith('smart://')) {
+  if (!raw || raw === 'PC' || raw.startsWith('smart://') || raw.startsWith('duplicates://')) {
     return null;
   }
 
