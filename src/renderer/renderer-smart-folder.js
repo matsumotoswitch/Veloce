@@ -15,6 +15,7 @@ import { setSetting } from '../common/settings-store.js';
 export const DUPLICATES_VIRTUAL_PATH = 'duplicates://exact';
 
 const delegatedContainers = new WeakSet();
+const delegatedFooters = new WeakSet();
 const delegatedSections = new WeakSet();
 let currentSmartFolderOptions = {};
 let lastDuplicatesGroupCount = null;
@@ -192,6 +193,14 @@ export function initSmartFolders(options = {}) {
 
   currentSmartFolderOptions = options;
 
+  const section = document.getElementById('smart-folders-section');
+  let footer = document.getElementById('smart-folders-footer');
+  if (!footer && section) {
+    footer = document.createElement('div');
+    footer.id = 'smart-folders-footer';
+    section.appendChild(footer);
+  }
+
   const fragment = document.createDocumentFragment();
   const folders = appState.smartFolders || [];
 
@@ -199,16 +208,36 @@ export function initSmartFolders(options = {}) {
     fragment.appendChild(createSmartFolderNode(f));
   });
 
-  if (folders.length > 0) {
-    const divider = document.createElement('div');
-    divider.className = 'smart-folder-divider';
-    fragment.appendChild(divider);
-  }
-  fragment.appendChild(createFixedDuplicatesNode(lastDuplicatesGroupCount));
-
-  // 1回のReflowでDOMツリーを更新
+  // 1回のReflowでスクロール対象のユーザー定義スマートフォルダ一覧を更新
   container.replaceChildren(fragment);
+
+  // 固定項目「重複ファイル」はスクロールしても常時表示される下部フッターへ配置する
+  if (footer) {
+    footer.replaceChildren(createFixedDuplicatesNode(lastDuplicatesGroupCount));
+  } else {
+    container.appendChild(createFixedDuplicatesNode(lastDuplicatesGroupCount));
+  }
+
   updateSmartFolderCountsUI();
+
+  // 固定フッター内のクリックイベント委譲（フッター要素ごとに1回だけ設定）
+  if (footer && !delegatedFooters.has(footer)) {
+    delegatedFooters.add(footer);
+    footer.addEventListener('click', (e) => {
+      const item = e.target.closest('.smart-folder-item[data-fixed="duplicates"]');
+      if (!item) return;
+
+      const prevSmartSelected = container.querySelector('.smart-folder-item.selected');
+      if (prevSmartSelected) prevSmartSelected.classList.remove('selected');
+
+      const prevTreeSelected = document.querySelector('#dir-tree .tree-item.selected');
+      if (prevTreeSelected) prevTreeSelected.classList.remove('selected');
+
+      if (typeof currentSmartFolderOptions.onOpenDuplicates === 'function') {
+        currentSmartFolderOptions.onOpenDuplicates();
+      }
+    });
+  }
 
   // イベント委譲 (Event Delegation) はコンテナ単位で1回だけ設定
   if (!delegatedContainers.has(container)) {
@@ -227,12 +256,16 @@ export function initSmartFolders(options = {}) {
       if (prevSmartSelected && prevSmartSelected !== item) {
         prevSmartSelected.classList.remove('selected');
       }
+      const fixedDupItem = document.getElementById('smart-folder-duplicates');
+      if (fixedDupItem && fixedDupItem !== item) {
+        fixedDupItem.classList.remove('selected');
+      }
 
       // ツリー側の選択状態を解除
       const prevTreeSelected = document.querySelector('#dir-tree .tree-item.selected');
       if (prevTreeSelected) prevTreeSelected.classList.remove('selected');
 
-      // 固定項目「重複ファイル」クリック時
+      // フォールバック（フッター未存在DOMでリスト内描画された場合）の固定項目クリック処理
       if (item.dataset.fixed === 'duplicates') {
         if (typeof currentSmartFolderOptions.onOpenDuplicates === 'function') {
           currentSmartFolderOptions.onOpenDuplicates();
@@ -266,13 +299,19 @@ export function initSmartFolders(options = {}) {
     });
   }
 
-  const section = document.getElementById('smart-folders-section');
   if (section && !delegatedSections.has(section)) {
     delegatedSections.add(section);
     section.addEventListener('contextmenu', (e) => {
       const getContextMenu = currentSmartFolderOptions.getContextMenuManager || (() => window.contextMenuManager);
       const cmm = getContextMenu();
       if (!cmm) return;
+
+      // 固定フッター領域での右クリックはスマートフォルダ編集メニューを出さない
+      if (e.target.closest('#smart-folders-footer')) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
 
       const item = e.target.closest('.smart-folder-item');
       if (item) {

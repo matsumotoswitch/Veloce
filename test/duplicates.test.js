@@ -1,7 +1,11 @@
+import fs from 'fs';
+import path from 'path';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { appState } from '../src/renderer/renderer-state.js';
+import { uiManager } from '../src/renderer/renderer-ui.js';
 import {
   initSmartFolders,
+  updateDuplicatesSmartFolderCountUI,
   DUPLICATES_VIRTUAL_PATH
 } from '../src/renderer/renderer-smart-folder.js';
 import {
@@ -388,5 +392,134 @@ describe('Exact Duplicate Detection UI & Smart Folder Integration', () => {
     expect(resolvedThumb.src).toContain('127.0.0.1:43210');
     expect(resolvedThumb.src).toContain('hash=abc123');
     expect(resolvedThumb.src).toContain('token=test-token');
+  });
+
+  it('uses custom tooltip instead of native title attributes across duplicates view', async () => {
+    const showTooltipSpy = vi.spyOn(uiManager, 'showCustomTooltip').mockImplementation(() => {});
+    const hideTooltipSpy = vi.spyOn(uiManager, 'hideCustomTooltip').mockImplementation(() => {});
+
+    window.veloceAPI.findExactDuplicates.mockResolvedValue({
+      scanId: 5,
+      cancelled: false,
+      totalCandidates: 2,
+      hashedCount: 2,
+      cachedCount: 0,
+      skippedMissingCount: 0,
+      ignoredGroupCount: 0,
+      groups: [
+        {
+          groupSignature: 'v1:2:tooltip_test',
+          contentHash: 'abcd1234',
+          size: 4096,
+          members: [
+            { path: 'C:\\DirA\\pic1.png', name: 'pic1.png', size: 4096, mtime: 1700000000000, width: 200, height: 200, hasThumbnailCache: true, hashKey: 'tk1' },
+            { path: 'C:\\DirB\\pic2.png', name: 'pic2.png', size: 4096, mtime: 1700000000000, width: 200, height: 200, hasThumbnailCache: true, hashKey: 'tk2' }
+          ]
+        }
+      ]
+    });
+
+    const controller = createDuplicatesController();
+    await controller.enter({ rescan: true });
+
+    const view = document.getElementById('duplicates-view');
+
+    // ネイティブ title 属性が重複画面内に一切残っていないこと
+    expect(view.querySelectorAll('[title]')).toHaveLength(0);
+
+    // 「無視」ボタンホバーでカスタムツールチップが表示されること
+    const ignoreBtn = view.querySelector('.duplicate-ignore-btn');
+    ignoreBtn.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, clientX: 120, clientY: 80 }));
+    expect(showTooltipSpy).toHaveBeenCalledWith('このグループを無視して次回以降表示しない', 120, 80);
+
+    // 「ゴミ箱へ移動」ボタンホバーでカスタムツールチップが表示されること
+    const trashBtn = view.querySelector('.duplicate-trash-btn');
+    trashBtn.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, clientX: 200, clientY: 160 }));
+    expect(showTooltipSpy).toHaveBeenCalledWith('このファイルをゴミ箱へ移動', 200, 160);
+
+    // 「再検出」ボタンホバーでカスタムツールチップが表示されること
+    const rescanBtn = view.querySelector('.duplicates-rescan-btn');
+    rescanBtn.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, clientX: 300, clientY: 20 }));
+    expect(showTooltipSpy).toHaveBeenCalledWith('重複ファイルを再検出', 300, 20);
+
+    // パスおよびメンバー行ホバーでカスタムツールチップが表示されること
+    const pathEl = view.querySelector('.duplicate-member-path');
+    pathEl.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, clientX: 150, clientY: 140 }));
+    expect(showTooltipSpy).toHaveBeenCalledWith('C:\\DirA\\pic1.png', 150, 140);
+
+    const rowEl = view.querySelector('.duplicate-member-row');
+    rowEl.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, clientX: 90, clientY: 140 }));
+    expect(showTooltipSpy).toHaveBeenCalledWith('ダブルクリックでビューアを開く', 90, 140);
+
+    // コンテナから離れたらカスタムツールチップが隠れること
+    view.dispatchEvent(new MouseEvent('mouseleave'));
+    expect(hideTooltipSpy).toHaveBeenCalled();
+
+    showTooltipSpy.mockRestore();
+    hideTooltipSpy.mockRestore();
+  });
+
+  it('pins fixed "重複ファイル" item in #smart-folders-footer below scrollable #smart-folders-list while preserving count', () => {
+    const onOpenDuplicates = vi.fn();
+    initSmartFolders({ onOpenDuplicates });
+    updateDuplicatesSmartFolderCountUI(5681);
+
+    const list = document.getElementById('smart-folders-list');
+    const footer = document.getElementById('smart-folders-footer');
+    const fixedItem = document.getElementById('smart-folder-duplicates');
+
+    expect(footer).not.toBeNull();
+    expect(footer.contains(fixedItem)).toBe(true);
+    expect(list.contains(fixedItem)).toBe(false);
+    expect(fixedItem.querySelector('.smart-folder-count').textContent).toBe('5,681');
+    expect(fixedItem.querySelector('.smart-folder-count').classList.contains('show')).toBe(true);
+
+    // スマートフォルダ再描画後も下部フッターへの固定配置と件数表示が維持されること
+    initSmartFolders({ onOpenDuplicates });
+    const fixedAfterRerender = document.getElementById('smart-folder-duplicates');
+    expect(document.getElementById('smart-folders-footer').contains(fixedAfterRerender)).toBe(true);
+    expect(fixedAfterRerender.querySelector('.smart-folder-count').textContent).toBe('5,681');
+
+    fixedAfterRerender.click();
+    expect(onOpenDuplicates).toHaveBeenCalledTimes(1);
+  });
+
+  it('enforces 128px member thumbnails, center pane left/right borders, sticky footer, and aligned count right-edge in CSS & HTML', () => {
+    const baseCss = fs.readFileSync(path.resolve(__dirname, '../src/common/css/base.css'), 'utf-8');
+    const componentsCss = fs.readFileSync(path.resolve(__dirname, '../src/renderer/css/components.css'), 'utf-8');
+    const layoutCss = fs.readFileSync(path.resolve(__dirname, '../src/renderer/css/layout.css'), 'utf-8');
+    const indexHtml = fs.readFileSync(path.resolve(__dirname, '../src/index.html'), 'utf-8');
+
+    // 1. メンバーサムネイルが 128x128px であること
+    expect(componentsCss).toMatch(/\.duplicate-member-thumb-wrap\s*\{[^}]*width:\s*128px;[^}]*height:\s*128px;/);
+
+    // 2. 重複ビュー本体に通常サムネイルペインと同じ左右枠線があること（両テーマの --border-color 使用）
+    expect(componentsCss).toMatch(/\.duplicates-body\s*\{[^}]*border-left:\s*1px solid var\(--border-color\);/);
+    expect(componentsCss).toMatch(/\.duplicates-body\s*\{[^}]*border-right:\s*1px solid var\(--border-color\);/);
+    expect(layoutCss).toContain(':root[data-theme="light"] .duplicates-header');
+    expect(layoutCss).toContain(':root[data-left-collapsed="true"] .duplicates-body');
+    expect(layoutCss).toContain(':root[data-right-collapsed="true"] .duplicates-body');
+
+    // 4. スマートフォルダ欄下部フッターが HTML と CSS で固定配置されていること
+    expect(indexHtml).toContain('<div id="smart-folders-footer"></div>');
+    expect(layoutCss).toMatch(/#smart-folders-list\s*\{[^}]*overflow-y:\s*scroll;[^}]*min-height:\s*0;/);
+    expect(layoutCss).toMatch(/#smart-folders-footer\s*\{[^}]*flex-shrink:\s*0;[^}]*border-top:\s*1px solid var\(--border-color\);/);
+
+    // 5. #smart-folders-list（右パディング 8px + カスタムスクロールバー幅 12px = 20px）と
+    //    #smart-folders-footer（右パディング 20px）の右端インセットが一致し、件数が tabular-nums であること
+    const scrollbarWidthMatch = baseCss.match(/::-webkit-scrollbar\s*\{[^}]*width:\s*(\d+)px;/);
+    const listPaddingMatch = layoutCss.match(/#smart-folders-list\s*\{[^}]*padding:\s*\d+px\s+(\d+)px\s+\d+px\s+(\d+)px;/);
+    const footerPaddingMatch = layoutCss.match(/#smart-folders-footer\s*\{[^}]*padding:\s*\d+px\s+(\d+)px\s+\d+px\s+(\d+)px;/);
+    expect(scrollbarWidthMatch).not.toBeNull();
+    expect(listPaddingMatch).not.toBeNull();
+    expect(footerPaddingMatch).not.toBeNull();
+    const scrollbarWidth = Number(scrollbarWidthMatch[1]);
+    const listRightPad = Number(listPaddingMatch[1]);
+    const listLeftPad = Number(listPaddingMatch[2]);
+    const footerRightPad = Number(footerPaddingMatch[1]);
+    const footerLeftPad = Number(footerPaddingMatch[2]);
+    expect(footerRightPad).toBe(listRightPad + scrollbarWidth);
+    expect(footerLeftPad).toBe(listLeftPad);
+    expect(layoutCss).toMatch(/\.smart-folder-count\s*\{[^}]*font-variant-numeric:\s*tabular-nums;/);
   });
 });

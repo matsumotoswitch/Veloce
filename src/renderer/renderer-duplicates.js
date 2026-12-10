@@ -17,7 +17,7 @@
 //    アイコンには静的 SVG 定数のみを使用する。
 // ============================================================================
 
-import { UIManager, formatBytesHuman, formatSize, formatDate, PLACEHOLDER_GIF_URL, AUDIO_PLACEHOLDER_URL } from './renderer-ui.js';
+import { UIManager, uiManager, formatBytesHuman, formatSize, formatDate, PLACEHOLDER_GIF_URL, AUDIO_PLACEHOLDER_URL } from './renderer-ui.js';
 import { isAudioFile, getAudioCoverUrl } from '../common/utils.js';
 import {
   DUPLICATES_VIRTUAL_PATH,
@@ -229,7 +229,7 @@ export function createDuplicatesController(options = {}) {
     row.dataset.groupSignature = group.groupSignature;
     row.dataset.memberPath = member.path;
     row.dataset.memberIndex = String(memberIndex);
-    row.title = 'ダブルクリックでビューアを開く';
+    row.dataset.tooltip = 'ダブルクリックでビューアを開く';
 
     const thumbWrap = document.createElement('div');
     thumbWrap.className = 'duplicate-member-thumb-wrap';
@@ -247,7 +247,7 @@ export function createDuplicatesController(options = {}) {
     const pathEl = document.createElement('div');
     pathEl.className = 'duplicate-member-path';
     pathEl.textContent = member.path;
-    pathEl.title = member.path;
+    pathEl.dataset.tooltip = member.path;
 
     const metaEl = document.createElement('div');
     metaEl.className = 'duplicate-member-meta';
@@ -276,7 +276,7 @@ export function createDuplicatesController(options = {}) {
     trashBtn.dataset.action = 'trash-member';
     trashBtn.dataset.groupSignature = group.groupSignature;
     trashBtn.dataset.memberPath = member.path;
-    trashBtn.title = 'このファイルをゴミ箱へ移動';
+    trashBtn.dataset.tooltip = 'このファイルをゴミ箱へ移動';
 
     const trashIcon = document.createElement('span');
     trashIcon.className = 'duplicate-btn-icon';
@@ -327,7 +327,7 @@ export function createDuplicatesController(options = {}) {
     ignoreBtn.className = 'duplicate-action-btn duplicate-ignore-btn';
     ignoreBtn.dataset.action = 'ignore-group';
     ignoreBtn.dataset.groupSignature = group.groupSignature;
-    ignoreBtn.title = 'このグループを無視して次回以降表示しない';
+    ignoreBtn.dataset.tooltip = 'このグループを無視して次回以降表示しない';
 
     const ignoreIcon = document.createElement('span');
     ignoreIcon.className = 'duplicate-btn-icon';
@@ -438,7 +438,7 @@ export function createDuplicatesController(options = {}) {
     rescanBtnEl.className = 'duplicate-action-btn duplicates-rescan-btn';
     rescanBtnEl.dataset.action = 'rescan';
     rescanBtnEl.disabled = state.scanning;
-    rescanBtnEl.title = '重複ファイルを再検出';
+    rescanBtnEl.dataset.tooltip = '重複ファイルを再検出';
 
     const rescanIcon = document.createElement('span');
     rescanIcon.className = 'duplicate-btn-icon';
@@ -701,7 +701,34 @@ export function createDuplicatesController(options = {}) {
     if (!container || boundContainer === container) return;
     boundContainer = container;
 
+    const hideTooltip = () => {
+      if (uiManager && typeof uiManager.hideCustomTooltip === 'function') {
+        uiManager.hideCustomTooltip();
+      }
+    };
+
+    const showDelegatedTooltip = (e) => {
+      const target = e.target && typeof e.target.closest === 'function'
+        ? e.target.closest('[data-tooltip]')
+        : null;
+      if (!target || target.disabled) {
+        hideTooltip();
+        return;
+      }
+      const text = target.dataset.tooltip;
+      if (text && uiManager && typeof uiManager.showCustomTooltip === 'function') {
+        uiManager.showCustomTooltip(text, e.clientX, e.clientY);
+      } else {
+        hideTooltip();
+      }
+    };
+
+    container.addEventListener('mouseover', showDelegatedTooltip);
+    container.addEventListener('mousemove', showDelegatedTooltip);
+    container.addEventListener('mouseleave', hideTooltip);
+
     container.addEventListener('click', (e) => {
+      hideTooltip();
       const actionBtn = e.target.closest('button[data-action]');
       if (actionBtn) {
         e.stopPropagation();
@@ -851,6 +878,9 @@ export function createDuplicatesController(options = {}) {
     if (!state.active) return;
     state.active = false;
     state.requestSeq += 1;
+    if (uiManager && typeof uiManager.hideCustomTooltip === 'function') {
+      uiManager.hideCustomTooltip();
+    }
     if (state.scanning) {
       state.scanning = false;
       if (window.veloceAPI && typeof window.veloceAPI.cancelDuplicateScan === 'function') {

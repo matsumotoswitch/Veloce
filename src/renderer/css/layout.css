@@ -146,6 +146,7 @@
 :root[data-theme="light"] .pane-header,
 :root[data-theme="light"] #file-table th,
 :root[data-theme="light"] #thumbnail-controls,
+:root[data-theme="light"] .duplicates-header,
 :root[data-theme="light"] .resizer,
 :root[data-theme="light"] .resizer-h,
 :root[data-theme="light"] .resizer-toggle,
@@ -520,6 +521,7 @@ body.is-resizing #tag-frequency-section {
 }
 
 :root[data-left-collapsed="true"] #smart-folders-list,
+:root[data-left-collapsed="true"] #smart-folders-footer,
 :root[data-left-collapsed="true"] #dir-tree,
 :root[data-left-collapsed="true"] #tag-frequency-list {
   border-right: none !important;
@@ -530,12 +532,14 @@ body.is-resizing #tag-frequency-section {
 }
 
 :root[data-left-collapsed="true"] #center-top,
-:root[data-left-collapsed="true"] #thumbnail-grid {
+:root[data-left-collapsed="true"] #thumbnail-grid,
+:root[data-left-collapsed="true"] .duplicates-body {
   border-left: none !important;
 }
 
 :root[data-right-collapsed="true"] #center-top,
-:root[data-right-collapsed="true"] #thumbnail-grid {
+:root[data-right-collapsed="true"] #thumbnail-grid,
+:root[data-right-collapsed="true"] .duplicates-body {
   border-right: none !important;
 }
 
@@ -544,10 +548,22 @@ body.is-resizing #tag-frequency-section {
   flex-direction: column;
   gap: 0px;
   padding: 8px 8px 8px 12px;
-  overflow-y: auto;
-  scrollbar-gutter: stable;
+  /* Custom scrollbar width (12px in base.css) is reserved consistently via overflow-y: scroll
+     so Chromium 109 keeps the exact same right inset in both overflowing and non-overflowing states. */
+  overflow-y: scroll;
   flex: 1;
+  min-height: 0;
   border-right: 1px solid var(--border-color);
+}
+
+#smart-folders-footer {
+  flex-shrink: 0;
+  /* Right padding (20px) = #smart-folders-list right padding (8px) + custom scrollbar width (12px)
+     so .smart-folder-item and .smart-folder-count align vertically with items in #smart-folders-list. */
+  padding: 4px 20px 6px 12px;
+  border-top: 1px solid var(--border-color);
+  border-right: 1px solid var(--border-color);
+  background: var(--side-pane-bg);
 }
 
 .pane-header {
@@ -664,6 +680,7 @@ body.is-resizing #tag-frequency-section {
   font-size: inherit;
   font-family: inherit;
   font-weight: inherit;
+  font-variant-numeric: tabular-nums;
   color: inherit;
   display: none;
   line-height: inherit;
