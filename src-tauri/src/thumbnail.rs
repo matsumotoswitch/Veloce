@@ -130,6 +130,9 @@ pub(crate) struct ThumbnailResult {
     /// フォルダ切り替え（世代更新）により生成を打ち切ったアイテムであるか。
     /// フロントエンドはこのフラグが立ったアイテムを生成失敗として扱わず、優先キューへ再投入する。
     cancelled: bool,
+    /// DB への一括保存（`commit_pending_thumbnails_batch`）が失敗したアイテムであるか。
+    /// 保存失敗時は `url` を空文字として返し、フロントエンド側が安全に再キュー・再試行できるようにする。
+    commit_failed: bool,
 }
 
 /// サムネイル一括生成の世代カウンタ。
@@ -200,6 +203,9 @@ pub(crate) fn compute_thumbnail_batch(
 ) -> Vec<ThumbnailResult> {
     use rayon::prelude::*;
 
+    #[cfg(debug_assertions)]
+    let t_total_start = std::time::Instant::now();
+
     let items_with_hash: Vec<(String, u64, String)> = files_to_process
         .into_iter()
         .map(|(file_path, mtime)| {
@@ -209,14 +215,28 @@ pub(crate) fn compute_thumbnail_batch(
         })
         .collect();
 
+    #[cfg(debug_assertions)]
+    let t_db_lookup_start = std::time::Instant::now();
     let all_hashes: Vec<String> = items_with_hash.iter().map(|(_, _, h)| h.clone()).collect();
     let cached_hashes = fetch_cached_thumbnail_hashes(db_conn, &all_hashes);
+    #[cfg(debug_assertions)]
+    let db_lookup_ms = t_db_lookup_start.elapsed().as_secs_f64() * 1000.0;
 
+    #[cfg(debug_assertions)]
+    let t_generate_start = std::time::Instant::now();
     let computed: Vec<(ThumbnailResult, Option<PendingThumbnailWrite>)> = items_with_hash
         .into_par_iter()
         .map(|(file_path, mtime, hash_key)| {
             if is_cancelled() {
-                return (ThumbnailResult { path: file_path, url: String::new(), cancelled: true }, None);
+                return (
+                    ThumbnailResult {
+                        path: file_path,
+                        url: String::new(),
+                        cancelled: true,
+                        commit_failed: false,
+                    },
+                    None,
+                );
             }
             let build_url = || {
                 let token_param = if video_token.is_empty() { String::new() } else { format!("&token={}", video_token) };
@@ -232,29 +252,95 @@ pub(crate) fn compute_thumbnail_batch(
 
             if cached_hashes.contains(&hash_key) || thumbnail_cache_exists(db_conn, &file_path, mtime, Some(&hash_key)) {
                 let url = build_url();
-                return (ThumbnailResult { path: file_path, url, cancelled: false }, None);
+                return (
+                    ThumbnailResult {
+                        path: file_path,
+                        url,
+                        cancelled: false,
+                        commit_failed: false,
+                    },
+                    None,
+                );
             }
 
             if let Some(pending) = generate_pending_thumbnail_no_clone(&file_path, mtime, Some(&hash_key)) {
                 let url = build_url();
-                (ThumbnailResult { path: file_path, url, cancelled: false }, Some(pending))
+                (
+                    ThumbnailResult {
+                        path: file_path,
+                        url,
+                        cancelled: false,
+                        commit_failed: false,
+                    },
+                    Some(pending),
+                )
             } else {
-                (ThumbnailResult { path: file_path, url: String::new(), cancelled: false }, None)
+                (
+                    ThumbnailResult {
+                        path: file_path,
+                        url: String::new(),
+                        cancelled: false,
+                        commit_failed: false,
+                    },
+                    None,
+                )
             }
         })
         .collect();
+    #[cfg(debug_assertions)]
+    let generate_ms = t_generate_start.elapsed().as_secs_f64() * 1000.0;
 
     let mut results = Vec::with_capacity(computed.len());
     let mut pending_writes = Vec::new();
+    let mut pending_result_indices = Vec::new();
     for (res, pending_opt) in computed {
+        let idx = results.len();
         results.push(res);
         if let Some(p) = pending_opt {
             pending_writes.push(p);
+            pending_result_indices.push(idx);
         }
     }
 
+    #[cfg(debug_assertions)]
+    let t_commit_start = std::time::Instant::now();
+    #[cfg(debug_assertions)]
+    let mut commit_ok = true;
     if !pending_writes.is_empty() {
-        let _ = commit_pending_thumbnails_batch(db_conn, &pending_writes);
+        if let Err(err) = commit_pending_thumbnails_batch(db_conn, &pending_writes) {
+            #[cfg(debug_assertions)]
+            {
+                commit_ok = false;
+            }
+            eprintln!(
+                "[Veloce: ERROR] commit_pending_thumbnails_batch failed (count={}): {}",
+                pending_writes.len(),
+                err
+            );
+            // DB への保存に失敗した新規生成アイテムは、ローカルHTTPサーバーの404および
+            // 誤キャッシュ登録を防ぐため URL を返さず commit_failed=true でフロントエンドへ再キューを促す
+            for idx in pending_result_indices {
+                results[idx].url.clear();
+                results[idx].commit_failed = true;
+            }
+        }
+    }
+    #[cfg(debug_assertions)]
+    {
+        let commit_ms = t_commit_start.elapsed().as_secs_f64() * 1000.0;
+        let total_ms = t_total_start.elapsed().as_secs_f64() * 1000.0;
+        let cached_count = results.iter().filter(|r| !r.url.is_empty()).count().saturating_sub(if commit_ok { pending_writes.len() } else { 0 });
+        println!(
+            "[Veloce: PERF] thumbnail_batch len={} cached={} generated={} commit={} db_lookup={:.2}ms generate={:.2}ms commit_time={:.2}ms total={:.2}ms",
+            results.len(),
+            cached_count,
+            pending_writes.len(),
+            if commit_ok { "ok" } else { "err" },
+            db_lookup_ms,
+            generate_ms,
+            commit_ms,
+            total_ms
+        );
     }
 
     results
@@ -358,6 +444,7 @@ pub(crate) fn get_cached_thumbnail_batch_inner(
                             path: file_path,
                             url,
                             cancelled: false,
+                            commit_failed: false,
                         });
                     }
                 }
@@ -1071,7 +1158,12 @@ pub(crate) fn generate_thumbnail_inner_with_hash(
 ) -> Vec<u8> {
     let (bytes, pending_opt) = generate_thumbnail_compute_only(file_path, mtime, direct_hash, db_conn);
     if let Some(pending) = pending_opt {
-        let _ = commit_pending_thumbnails_batch(db_conn, &[pending]);
+        if let Err(err) = commit_pending_thumbnails_batch(db_conn, &[pending]) {
+            eprintln!(
+                "[Veloce: ERROR] generate_thumbnail_inner_with_hash commit failed (path={}): {}",
+                file_path, err
+            );
+        }
     }
     bytes
 }
@@ -2048,7 +2140,7 @@ mod tests {
         {
             let conn = pool.get().unwrap();
             conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS cache (hash_key TEXT PRIMARY KEY, thumbnail BLOB, path TEXT, last_accessed INTEGER);"
+                "CREATE TABLE IF NOT EXISTS cache (hash_key TEXT PRIMARY KEY, thumbnail BLOB, path TEXT, mtime INTEGER DEFAULT 0, last_accessed INTEGER);"
             ).unwrap();
         }
 
@@ -2820,6 +2912,77 @@ mod tests {
             crate::foreground_load_active_count() <= before || crate::foreground_load_active_count() == before,
             "全ガード解放後に自身の加算分が残留しないこと"
         );
+    }
+
+    #[test]
+    fn test_compute_thumbnail_batch_commit_failure_clears_url_and_sets_commit_failed() {
+        use image::{Rgb, RgbImage};
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db_path = temp_dir.path().join("commit_fail_test.db");
+        let manager = r2d2_sqlite::SqliteConnectionManager::file(&db_path);
+        let pool = r2d2::Pool::builder().max_size(4).build(manager).unwrap();
+
+        let cached_path = temp_dir.path().join("already_cached.png");
+        let fresh_path = temp_dir.path().join("fresh_new.png");
+        let mut img = RgbImage::new(32, 32);
+        for pixel in img.pixels_mut() {
+            *pixel = Rgb([100, 140, 220]);
+        }
+        img.save_with_format(&cached_path, image::ImageFormat::Png).unwrap();
+        img.save_with_format(&fresh_path, image::ImageFormat::Png).unwrap();
+
+        let cached_str = cached_path.to_string_lossy().into_owned();
+        let fresh_str = fresh_path.to_string_lossy().into_owned();
+        let cached_clean = normalize_unc_path(&cached_str).into_owned();
+        let cached_hash = crate::utils::hash_path_mtime_hex(&cached_clean, 1000);
+
+        // 旧バージョンの非冪等トリガーと末尾孤立 FTS 行を作成し、新規 INSERT のコミット失敗を再現
+        {
+            let conn = pool.get().unwrap();
+            crate::init_cache_schema_ddl(&conn).unwrap();
+            conn.execute(
+                "CREATE VIRTUAL TABLE cache_fts USING fts5(hash_key UNINDEXED, searchable_prompt, searchable_negative_prompt, searchable_source)",
+                [],
+            ).unwrap();
+            conn.execute(
+                "CREATE TRIGGER cache_ai AFTER INSERT ON cache BEGIN
+                    INSERT INTO cache_fts(rowid, hash_key, searchable_prompt, searchable_negative_prompt, searchable_source)
+                    VALUES (new.rowid, new.hash_key, new.searchable_prompt, new.searchable_negative_prompt, new.searchable_source);
+                END;",
+                [],
+            ).unwrap();
+            // rowid=1 に既存キャッシュを登録
+            conn.execute(
+                "INSERT INTO cache (hash_key, thumbnail, path, mtime, last_accessed) VALUES (?1, ?2, ?3, 1000, 1000)",
+                rusqlite::params![cached_hash, vec![0xFFu8, 0xD8, 0xFF, 0xD9], cached_clean],
+            ).unwrap();
+            // rowid=2 に孤立 FTS 行を仕込み、新規 INSERT が UNIQUE 制約違反で失敗する状態を作る
+            conn.execute(
+                "INSERT INTO cache_fts(rowid, hash_key, searchable_prompt, searchable_negative_prompt, searchable_source) VALUES (2, 'orphan', '', '', '')",
+                [],
+            ).unwrap();
+        }
+
+        let results = compute_thumbnail_batch(
+            vec![(cached_str.clone(), 1000), (fresh_str.clone(), 2000)],
+            &pool,
+            12345,
+            "tok",
+            &|| false,
+        );
+        assert_eq!(results.len(), 2);
+
+        // 既存キャッシュヒット分は URL を返し commit_failed=false のまま維持されること
+        let r_cached = results.iter().find(|r| r.path == cached_str).unwrap();
+        assert!(!r_cached.url.is_empty(), "既存キャッシュ分は URL を維持すること");
+        assert!(!r_cached.commit_failed);
+
+        // 保存失敗した新規生成分は URL が空かつ commit_failed=true で返ること
+        let r_fresh = results.iter().find(|r| r.path == fresh_str).unwrap();
+        assert!(r_fresh.url.is_empty(), "保存失敗時は URL を返さないこと");
+        assert!(r_fresh.commit_failed, "保存失敗フラグ commit_failed が true になること");
+        assert!(!r_fresh.cancelled);
     }
 
 }

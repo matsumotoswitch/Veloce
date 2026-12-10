@@ -173,8 +173,12 @@ fn init_db() -> Result<r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>, String>
     // バックフィルはバックグラウンドスレッド（pool_clone.get()）に委譲します。
 
     // Triggers to keep FTS in sync (O(1) updates using rowid)
+    // cache_fts に孤立 rowid が残存していた場合でも新規 INSERT が UNIQUE constraint failed で停止しないよう、
+    // cache_ai は同一 rowid の先行削除を含めて常に最新の定義へ同期する。
+    let _ = conn.execute("DROP TRIGGER IF EXISTS cache_ai", []);
     conn.execute(
         "CREATE TRIGGER IF NOT EXISTS cache_ai AFTER INSERT ON cache BEGIN
+            DELETE FROM cache_fts WHERE rowid = new.rowid;
             INSERT INTO cache_fts(rowid, hash_key, searchable_prompt, searchable_negative_prompt, searchable_source)
             VALUES (new.rowid, new.hash_key, new.searchable_prompt, new.searchable_negative_prompt, new.searchable_source);
         END;", []
@@ -198,6 +202,11 @@ fn init_db() -> Result<r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>, String>
         END;", []
     ).map_err(|e| e.to_string())?;
 
+    // 既存の孤立 FTS 行（cache.rowid の最大値を超える行）を起動時に高速検出・除去する
+    if let Err(e) = repair_orphan_cache_fts_rows(&conn) {
+        eprintln!("[Veloce: ERROR] repair_orphan_cache_fts_rows failed: {}", e);
+    }
+
     let user_version: u32 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap_or(0);
@@ -217,6 +226,37 @@ fn init_db() -> Result<r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>, String>
     }
 
     Ok(pool)
+}
+
+/// `cache` テーブルの最大 `rowid` を超過して `cache_fts` に残存している孤立行を検出・削除する。
+/// SQLite の暗黙 `rowid` は `MAX(cache.rowid) + 1` から採番されるため、`cache_fts` に末尾の孤立行が残ると
+/// `cache_ai` トリガーが制約違反でロールバックし、以後すべての新規キャッシュ書き込みが失敗する。
+/// 正常時は B-tree 末尾参照 2 クエリのみで完了するため、起動オーバーヘッドは 1〜2ms 程度に収まる。
+pub(crate) fn repair_orphan_cache_fts_rows(conn: &rusqlite::Connection) -> Result<usize, rusqlite::Error> {
+    let cache_max_rowid: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(rowid), 0) FROM cache",
+        [],
+        |row| row.get(0),
+    )?;
+    let fts_max_rowid: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(rowid), 0) FROM cache_fts",
+        [],
+        |row| row.get(0),
+    )?;
+    if fts_max_rowid > cache_max_rowid {
+        let deleted = conn.execute(
+            "DELETE FROM cache_fts WHERE rowid > ?1",
+            [cache_max_rowid],
+        )?;
+        if deleted > 0 {
+            println!(
+                "[Veloce: INFO] Repaired {} orphan cache_fts rows (rowid > {}, prev max={})",
+                deleted, cache_max_rowid, fts_max_rowid
+            );
+        }
+        return Ok(deleted);
+    }
+    Ok(0)
 }
 
 /// キャッシュDBの現在のスキーマ・マイグレーション世代。
@@ -276,10 +316,11 @@ pub fn migrate_cache_db(conn: &mut rusqlite::Connection) -> Result<bool, rusqlit
         }
     }
 
-    // FTSバックフィル
+    // FTSバックフィル（孤立行を除去してから不足分を同期）
     let fts_count: i64 = conn.query_row("SELECT count(*) FROM cache_fts", [], |row| row.get(0)).unwrap_or(0);
     let cache_count: i64 = conn.query_row("SELECT count(*) FROM cache", [], |row| row.get(0)).unwrap_or(0);
     if fts_count != cache_count {
+        let _ = conn.execute("DELETE FROM cache_fts WHERE rowid NOT IN (SELECT rowid FROM cache)", []);
         let _ = conn.execute(
             "INSERT OR REPLACE INTO cache_fts(rowid, hash_key, searchable_prompt, searchable_negative_prompt, searchable_source)
              SELECT rowid, hash_key, searchable_prompt, searchable_negative_prompt, searchable_source FROM cache",
@@ -4092,6 +4133,7 @@ async fn clear_cache(state: tauri::State<'_, AppState>) -> Result<(), String> {
         // SQLite のキャッシュをクリア
         let conn = db_conn_clone.get().map_err(|e| e.to_string())?;
         let _ = conn.execute("DELETE FROM cache", []);
+        let _ = conn.execute("DELETE FROM cache_fts", []);
         let _ = conn.execute("VACUUM", []); // ファイルサイズを切り詰める
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         Ok::<(), String>(())
@@ -11751,5 +11793,61 @@ mod viewer_tests {
                 crate::models::TagFrequencyItem { tag: "明石".to_string(), count: 1 },
             ]
         );
+    }
+
+    #[test]
+    fn test_repair_orphan_cache_fts_rows_and_idempotent_cache_ai_trigger() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        init_cache_schema_ddl(&conn).unwrap();
+        conn.execute(
+            "CREATE VIRTUAL TABLE cache_fts USING fts5(hash_key UNINDEXED, searchable_prompt, searchable_negative_prompt, searchable_source)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "CREATE TRIGGER cache_ai AFTER INSERT ON cache BEGIN
+                DELETE FROM cache_fts WHERE rowid = new.rowid;
+                INSERT INTO cache_fts(rowid, hash_key, searchable_prompt, searchable_negative_prompt, searchable_source)
+                VALUES (new.rowid, new.hash_key, new.searchable_prompt, new.searchable_negative_prompt, new.searchable_source);
+            END;",
+            [],
+        ).unwrap();
+
+        // 既存行 rowid=1 を作成
+        conn.execute(
+            "INSERT INTO cache (hash_key, path, searchable_prompt, last_accessed) VALUES ('h1', 'p1.png', 'sky', 100)",
+            [],
+        ).unwrap();
+        // 末尾孤立 FTS 行（rowid=2, rowid=5）を意図的に作成
+        conn.execute(
+            "INSERT INTO cache_fts(rowid, hash_key, searchable_prompt, searchable_negative_prompt, searchable_source) VALUES (2, 'orphan2', 'stale', '', '')",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO cache_fts(rowid, hash_key, searchable_prompt, searchable_negative_prompt, searchable_source) VALUES (5, 'orphan5', 'stale', '', '')",
+            [],
+        ).unwrap();
+
+        // 1. 起動時修復関数が末尾孤立行 2 件を確実に除去すること
+        let repaired = repair_orphan_cache_fts_rows(&conn).unwrap();
+        assert_eq!(repaired, 2);
+        let fts_max: i64 = conn.query_row("SELECT COALESCE(MAX(rowid), 0) FROM cache_fts", [], |r| r.get(0)).unwrap();
+        assert_eq!(fts_max, 1);
+
+        // 2. 仮に途中／末尾に孤立 rowid=2 が再発していても、冪等 cache_ai トリガーにより INSERT が成功すること
+        conn.execute(
+            "INSERT INTO cache_fts(rowid, hash_key, searchable_prompt, searchable_negative_prompt, searchable_source) VALUES (2, 'orphan_again', 'old', '', '')",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO cache (hash_key, path, searchable_prompt, last_accessed) VALUES ('h2', 'p2.png', 'ocean', 200)",
+            [],
+        ).unwrap();
+
+        let matched: String = conn.query_row(
+            "SELECT hash_key FROM cache_fts WHERE searchable_prompt MATCH 'ocean'",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(matched, "h2");
     }
 }

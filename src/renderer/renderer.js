@@ -940,6 +940,7 @@ const menuRebuildFolderCache = createMenuItem('フォルダ全体のキャッシ
           const wrapper = uiMgr._domByPath.get(p);
           if (wrapper) {
             wrapper.classList.add('loading');
+            wrapper._thumbPlaceholder = true;
             const img = wrapper.children ? wrapper.children[0] : null;
             if (img) {
               img.dataset.currentSrc = '';
@@ -950,7 +951,20 @@ const menuRebuildFolderCache = createMenuItem('フォルダ全体のキャッシ
         }
       });
 
-      if (window.thumbnailManager) window.thumbnailManager.unshiftPreload(pathsToRebuild);
+      if (typeof uiManager.invalidateItemWindowCache === 'function') {
+        uiManager.invalidateItemWindowCache();
+      }
+      if (typeof uiManager.updateVirtualGrid === 'function') {
+        await uiManager.updateVirtualGrid(true);
+      }
+
+      if (window.thumbnailManager) {
+        if (typeof window.thumbnailManager.enqueueRebuild === 'function') {
+          window.thumbnailManager.enqueueRebuild(pathsToRebuild);
+        } else if (typeof window.thumbnailManager.unshiftPreload === 'function') {
+          window.thumbnailManager.unshiftPreload(pathsToRebuild);
+        }
+      }
 
       uiManager.dismissToast('rebuild-folder');
 
@@ -958,14 +972,14 @@ const menuRebuildFolderCache = createMenuItem('フォルダ全体のキャッシ
       if (typeof window.processNextTask === 'function') window.processNextTask();
     } else {
       uiManager.showToast("エラー: APIが見つかりません", 5000, 'error');
+      if (typeof uiManager.invalidateItemWindowCache === 'function') {
+        uiManager.invalidateItemWindowCache();
+      }
+      if (typeof uiManager.updateVirtualGrid === 'function') {
+        uiManager.updateVirtualGrid(true);
+      }
     }
 
-    if (typeof uiManager.invalidateItemWindowCache === 'function') {
-      uiManager.invalidateItemWindowCache();
-    }
-    if (typeof uiManager.updateVirtualGrid === 'function') {
-      uiManager.updateVirtualGrid(true);
-    }
     if (typeof uiManager.updateVirtualList === 'function') {
       uiManager.updateVirtualList(true);
     }

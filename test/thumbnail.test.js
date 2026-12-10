@@ -1904,6 +1904,508 @@ describe('Thumbnail Cache Rebuild Bug Fixes', () => {
         gridContainer.remove();
       });
     });
+
+    describe('Folder Cache Rebuild Queue Isolation & Bottom Scroll Stall Regression', () => {
+      it('enqueueRebuild items should survive resetPreload and complete all items, while clear() discards them', async () => {
+        const total = 43;
+        const paths = Array.from({ length: total }, (_, i) => `C:/test/rebuild_${String(i).padStart(2, '0')}.png`);
+        const resolvers = [];
+        window.veloceAPI.generateThumbnailBatch = vi.fn((batchPaths) => new Promise((resolve) => {
+          resolvers.push({ batchPaths, resolve });
+        }));
+        const runTaskSpy = vi.spyOn(manager, 'runTask').mockImplementation(() => {});
+
+        manager.enqueueRebuild(paths);
+        expect(manager.totalEnqueued).toBe(total);
+        expect(resolvers.length).toBe(1);
+
+        // プリロード追従リセット（resetPreload）を複数回実行しても rebuildQueue が消えないこと
+        manager.resetPreload();
+        manager.resetPreload();
+        expect(manager.rebuildQueue.length).toBeGreaterThan(0);
+
+        // バッチを順次完了させて全43件が最後まで処理されることを検証
+        let guard = 0;
+        while (resolvers.length > 0 && guard < 30) {
+          const next = resolvers.shift();
+          next.resolve(next.batchPaths.map((p) => ({
+            path: p,
+            url: `http://127.0.0.1:12345/?path=${encodeURIComponent(p)}&thumb=1`,
+            cancelled: false
+          })));
+          await new Promise((r) => setTimeout(r, 0));
+          guard++;
+        }
+
+        expect(testAppState.thumbnailUrls.size).toBe(total);
+        for (const p of paths) {
+          expect(testAppState.thumbnailUrls.has(p)).toBe(true);
+        }
+        expect(manager.rebuildQueue.length).toBe(0);
+        expect(manager.rebuildQueueSet.size).toBe(0);
+        expect(manager.priorityQueue.length).toBe(0);
+        expect(manager.activeTasks.size).toBe(0);
+        expect(manager.activeBatchCount).toBe(0);
+        expect(manager.activeViewportBatchCount).toBe(0);
+        expect(manager.activeBackgroundBatchCount).toBe(0);
+        // ネイティブバッチ利用可能時は静止画が JS 個別タスク（runTask）へ漏れないこと
+        expect(runTaskSpy).not.toHaveBeenCalled();
+
+        // フォルダ移動（clear）では未処理の rebuildQueue が破棄されること
+        testAppState.thumbnailUrls.clear();
+        const otherPaths = ['C:/old_folder/a.png', 'C:/old_folder/b.png'];
+        manager.enqueueRebuild(otherPaths);
+        manager.clear();
+        expect(manager.rebuildQueue.length).toBe(0);
+        expect(manager.rebuildQueueSet.size).toBe(0);
+        expect(manager.activeBatchCount).toBe(0);
+      });
+
+      it('43 items in 4-column grid scrolled to bottom and back should retain _domByPath for last 5 items and complete all thumbnails', async () => {
+        const { UIManager } = await import('../src/renderer/renderer-ui.js');
+
+        const total = 43;
+        const files = Array.from({ length: total }, (_, i) => ({
+          path: `C:/verify/img_${String(i).padStart(2, '0')}.png`,
+          name: `img_${String(i).padStart(2, '0')}.png`,
+          ext: '.png',
+          size: 1024 * 1024,
+          mtime: 1000 + i,
+          width: 1024,
+          height: 1024,
+          hasThumbnailCache: false
+        }));
+        const allPaths = files.map((f) => f.path);
+
+        testAppState.totalCount = total;
+        testAppState.initialChunk = null;
+        testAppState.thumbnailUrls.clear();
+        testAppState.selection.clear();
+        testAppState.ratings = {};
+        testAppState.dragState = { isAppDragging: false };
+        testAppState.preloadCursor = 0;
+        testAppState.rebuiltPaths = new Set(allPaths);
+        window.appState = testAppState;
+
+        // 4列表示 (itemSize=120, gap=8 => 128px/col, 4列=504px + padding16 => clientWidth=520)
+        // 3行表示 (12件画面内 => clientHeight=384)
+        const gridContainer = document.createElement('div');
+        gridContainer.id = 'center-bottom';
+        Object.defineProperty(gridContainer, 'clientWidth', { value: 520, configurable: true });
+        Object.defineProperty(gridContainer, 'clientHeight', { value: 384, configurable: true });
+        Object.defineProperty(gridContainer, 'scrollTop', { value: 0, writable: true, configurable: true });
+        document.body.appendChild(gridContainer);
+
+        const ui = new UIManager(testAppState);
+        ui.elements.thumbnailGrid = gridContainer;
+        ui.elements.thumbnailSizeSlider = { value: '120' };
+        window.uiManager = ui;
+
+        const resolvers = [];
+        window.veloceAPI.getItems = vi.fn((offset, limit) => Promise.resolve(files.slice(offset, offset + limit)));
+        window.veloceAPI.generateThumbnailBatch = vi.fn((batchPaths) => new Promise((resolve) => {
+          resolvers.push({ batchPaths, resolve });
+        }));
+
+        const localManager = new (manager.constructor)(8);
+        window.thumbnailManager = localManager;
+        window.processNextTask = () => localManager.processNext();
+
+        try {
+          // 1. 最上部で初期描画 + フォルダ全体再構築を投入
+          await ui.updateVirtualGrid(true);
+          localManager.enqueueRebuild(allPaths);
+
+          // 2. 段階的スクロール + 最下部ジャンプ + 上下スクロール繰り返し
+          // 11行 * 128 + 16 = 1424px, maxScrollTop = 1424 - 384 = 1040px
+          gridContainer.scrollTop = 520;
+          await ui.updateVirtualGrid(false);
+          gridContainer.scrollTop = 1040;
+          await ui.updateVirtualGrid(false);
+
+          // 最下部到達時点で末尾5件（38..42）がすべて _domByPath に存在し、表示中の要素を指していること
+          for (let i = total - 5; i < total; i++) {
+            const p = files[i].path;
+            const wrapper = ui._domByPath.get(p);
+            expect(wrapper).toBeDefined();
+            expect(wrapper.style.display).not.toBe('none');
+            expect(wrapper.dataset.filepath).toBe(p);
+          }
+
+          // 上スクロール → 再び最下部へ一気にジャンプ（DOMプール縮小差分が大きいケース）
+          gridContainer.scrollTop = 0;
+          await ui.updateVirtualGrid(false);
+          gridContainer.scrollTop = 1040;
+          await ui.updateVirtualGrid(false);
+
+          for (let i = total - 12; i < total; i++) {
+            const p = files[i].path;
+            const wrapper = ui._domByPath.get(p);
+            expect(wrapper).toBeDefined();
+            expect(wrapper.style.display).not.toBe('none');
+            expect(wrapper.dataset.filepath).toBe(p);
+          }
+
+          // 3. すべての保留バッチを完了させ、末尾5件を含め全43件が生成・DOM反映されること
+          let guard = 0;
+          while (resolvers.length > 0 && guard < 40) {
+            const next = resolvers.shift();
+            next.resolve(next.batchPaths.map((p) => ({
+              path: p,
+              url: `http://127.0.0.1:12345/?path=${encodeURIComponent(p)}&thumb=1`,
+              cancelled: false
+            })));
+            await new Promise((r) => setTimeout(r, 0));
+            guard++;
+          }
+
+          expect(testAppState.thumbnailUrls.size).toBe(total);
+          for (let i = total - 5; i < total; i++) {
+            const p = files[i].path;
+            const wrapper = ui._domByPath.get(p);
+            const img = wrapper.children[0];
+            expect(testAppState.thumbnailUrls.has(p)).toBe(true);
+            expect(img.src).toContain(encodeURIComponent(p));
+          }
+          expect(localManager.priorityQueue.length).toBe(0);
+          expect(localManager.rebuildQueue.length).toBe(0);
+          expect(localManager.activeTasks.size).toBe(0);
+          expect(localManager.activeBatchCount).toBe(0);
+          expect(localManager.activeViewportBatchCount).toBe(0);
+          expect(localManager.activeBackgroundBatchCount).toBe(0);
+        } finally {
+          localManager.clear();
+          gridContainer.remove();
+        }
+      });
+
+      it('updateVirtualGrid should refresh viewportPathSet when visible rows shift within the same buffered startIndex/endIndex', async () => {
+        const { UIManager } = await import('../src/renderer/renderer-ui.js');
+
+        const total = 43;
+        const files = Array.from({ length: total }, (_, i) => ({
+          path: `C:/mid/img_${String(i).padStart(2, '0')}.png`,
+          name: `img_${String(i).padStart(2, '0')}.png`,
+          ext: '.png',
+          size: 512,
+          mtime: 1000 + i,
+          hasThumbnailCache: false
+        }));
+
+        testAppState.totalCount = total;
+        testAppState.initialChunk = null;
+        testAppState.thumbnailUrls.clear();
+        testAppState.dragState = { isAppDragging: false };
+        window.appState = testAppState;
+        window.veloceAPI.getItems = vi.fn((offset, limit) => Promise.resolve(files.slice(offset, offset + limit)));
+        window.thumbnailManager = {
+          activeTasks: new Set(),
+          priorityQueueSet: new Set(),
+          enqueuePriorityBatch: vi.fn(),
+          purgeOutOfView: vi.fn(),
+          resetPreload: vi.fn(),
+          processNext: vi.fn()
+        };
+
+        const gridContainer = document.createElement('div');
+        Object.defineProperty(gridContainer, 'clientWidth', { value: 520, configurable: true });
+        Object.defineProperty(gridContainer, 'clientHeight', { value: 384, configurable: true });
+        Object.defineProperty(gridContainer, 'scrollTop', { value: 0, writable: true, configurable: true });
+        document.body.appendChild(gridContainer);
+
+        const ui = new UIManager(testAppState);
+        ui.elements.thumbnailGrid = gridContainer;
+        ui.elements.thumbnailSizeSlider = { value: '120' };
+
+        try {
+          await ui.updateVirtualGrid(true);
+          expect(ui.lastGridStartIndex).toBe(0);
+          expect(ui.lastGridEndIndex).toBe(42);
+          expect(testAppState.viewportPathSet.has(files[0].path)).toBe(true);
+          expect(testAppState.viewportPathSet.has(files[20].path)).toBe(false);
+
+          // startRow=3 へスクロール（bufferBefore=4 のため startIndex=0, endIndex=42 は不変だが画面内範囲は移動）
+          gridContainer.scrollTop = 3 * 128 + 10;
+          await ui.updateVirtualGrid(false);
+
+          expect(ui.lastGridStartIndex).toBe(0);
+          expect(ui.lastGridEndIndex).toBe(42);
+          expect(testAppState.viewportPathSet.has(files[0].path)).toBe(false);
+          expect(testAppState.viewportPathSet.has(files[20].path)).toBe(true);
+        } finally {
+          gridContainer.remove();
+        }
+      });
+
+      it('updateVirtualList should preserve grid _domByPath entries inside appState.visiblePathSet', async () => {
+        const { UIManager } = await import('../src/renderer/renderer-ui.js');
+
+        const files = Array.from({ length: 43 }, (_, i) => ({
+          path: `C:/list_grid/img_${i}.png`,
+          name: `img_${i}.png`,
+          ext: '.png',
+          size: 1000,
+          mtime: 1000 + i
+        }));
+        testAppState.totalCount = files.length;
+        testAppState.initialChunk = null;
+        testAppState.dragState = { isAppDragging: false };
+        testAppState.savedScrollTopList = 0;
+        testAppState.visiblePathSet = new Set();
+        window.veloceAPI.getItems = vi.fn((offset, limit) => Promise.resolve(files.slice(offset, offset + limit)));
+
+        const container = document.createElement('div');
+        container.id = 'center-top';
+        Object.defineProperty(container, 'clientHeight', { value: 280, configurable: true });
+        Object.defineProperty(container, 'scrollTop', { value: 0, writable: true, configurable: true });
+        const table = document.createElement('table');
+        const tbody = document.createElement('tbody');
+        table.appendChild(tbody);
+        container.appendChild(table);
+        document.body.appendChild(container);
+
+        const ui = new UIManager(testAppState);
+        ui.elements.fileListBody = tbody;
+        // グリッド側で末尾ファイルが表示されている状態
+        ui._domByPath = new Map([
+          [files[41].path, document.createElement('div')],
+          [files[42].path, document.createElement('div')]
+        ]);
+
+        const prevResizeObserver = global.ResizeObserver;
+        global.ResizeObserver = class {
+          observe() {}
+          disconnect() {}
+        };
+        try {
+          await ui.updateVirtualList(true);
+          expect(testAppState.visiblePathSet.has(files[0].path)).toBe(true);
+          expect(testAppState.visiblePathSet.has(files[41].path)).toBe(true);
+          expect(testAppState.visiblePathSet.has(files[42].path)).toBe(true);
+        } finally {
+          global.ResizeObserver = prevResizeObserver;
+          container.remove();
+        }
+      });
+
+      it('updateDOM onload/onerror should ignore stale callbacks after DOM slot is recycled for another file', () => {
+        const oldPath = 'C:/test/old_slot.png';
+        const newPath = 'C:/test/new_slot.png';
+        const wrapper = document.createElement('div');
+        wrapper.dataset.filepath = oldPath;
+        wrapper.classList.add('loading');
+        const img = document.createElement('img');
+        img.classList.add('loading');
+        wrapper.appendChild(img);
+        window.uiManager = { _domByPath: new Map([[oldPath, wrapper]]) };
+
+        Object.defineProperty(img, 'complete', { value: false, configurable: true });
+        Object.defineProperty(img, 'naturalWidth', { value: 0, configurable: true });
+
+        manager.updateDOM(oldPath, 'http://127.0.0.1:12345/old_slot.png');
+        const oldOnload = img.onload;
+        const oldOnerror = img.onerror;
+
+        // スクロールで同一スロットが別ファイルへ再利用された状態をシミュレート
+        wrapper.dataset.filepath = newPath;
+        wrapper.classList.add('loading');
+        img.classList.add('loading');
+        img.src = 'http://127.0.0.1:12345/new_slot.png';
+
+        // 旧ファイルの onload / onerror が遅延発火しても、新ファイルの loading 状態と src を破壊しないこと
+        oldOnload.call(img);
+        expect(wrapper.classList.contains('loading')).toBe(true);
+        expect(img.classList.contains('loading')).toBe(true);
+
+        oldOnerror.call(img);
+        expect(wrapper.classList.contains('loading')).toBe(true);
+        expect(img.classList.contains('loading')).toBe(true);
+        expect(img.src).toBe('http://127.0.0.1:12345/new_slot.png');
+      });
+
+      it('purgeOutOfView should remove untracked out-of-view items from priorityQueue while keeping rebuild progress totals', () => {
+        const localManager = new (manager.constructor)(4);
+        localManager.processNext = vi.fn();
+
+        const visible = 'C:/test/visible.png';
+        const untrackedOut = 'C:/test/untracked_out.png';
+        const rebuildOut = 'C:/test/rebuild_out.png';
+
+        localManager.enqueueRebuild([rebuildOut]);
+        localManager.enqueuePriorityBatch([visible, rebuildOut], true);
+        // _trackedPaths に存在しない優先タスク（再キュー後等）を手動挿入
+        localManager.priorityQueue.push({ filePath: untrackedOut, skipDbCheck: true });
+        localManager.priorityQueueSet.add(untrackedOut);
+
+        expect(localManager.totalEnqueued).toBe(2); // rebuildOut + visible
+
+        localManager.purgeOutOfView(new Set([visible]));
+
+        expect(localManager.priorityQueue.map((r) => r.filePath)).toEqual([visible]);
+        expect(localManager.priorityQueueSet.has(untrackedOut)).toBe(false);
+        expect(localManager.priorityQueueSet.has(rebuildOut)).toBe(false);
+        // rebuildOut は rebuildQueue に残っているため totalEnqueued が維持されること
+        expect(localManager.totalEnqueued).toBe(2);
+        expect(localManager.rebuildQueueSet.has(rebuildOut)).toBe(true);
+      });
+
+      it('checkThumbnailSelfHealing should re-enqueue stuck visible thumbnails even when other tasks remain in priorityQueue', async () => {
+        const { checkThumbnailSelfHealing } = await import('../src/renderer/renderer-thumbnails.js');
+
+        const queuedOtherPath = 'C:/test/other_in_priority.png';
+        const stuckVisiblePath = 'C:/test/stuck_visible.png';
+
+        window.appState = testAppState;
+        testAppState.activeCenterPane = 'grid';
+        testAppState.dragState = { isAppDragging: false };
+        testAppState.thumbnailUrls.clear();
+
+        const stuckWrapper = document.createElement('div');
+        stuckWrapper.dataset.filepath = stuckVisiblePath;
+        stuckWrapper.classList.add('loading');
+        const stuckImg = document.createElement('img');
+        stuckImg.classList.add('loading');
+        stuckImg.src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+        stuckWrapper.appendChild(stuckImg);
+
+        window.uiManager = {
+          _domByPath: new Map([[stuckVisiblePath, stuckWrapper]])
+        };
+
+        const localManager = new (manager.constructor)(4);
+        localManager.priorityQueue = [{ filePath: queuedOtherPath, skipDbCheck: true }];
+        localManager.priorityQueueSet = new Set([queuedOtherPath]);
+        const enqueueSpy = vi.spyOn(localManager, 'enqueuePriority').mockImplementation(() => {});
+        window.thumbnailManager = localManager;
+        window.processNextTask = vi.fn();
+
+        const retried = checkThumbnailSelfHealing();
+        expect(retried).toBe(1);
+        expect(enqueueSpy).toHaveBeenCalledTimes(1);
+        expect(enqueueSpy).toHaveBeenCalledWith(stuckVisiblePath);
+
+        // 画面内に未キュー要素が無くても、優先キューが残ったまま activeTasks が空なら processNext を再始動すること
+        stuckImg.classList.remove('loading');
+        stuckImg.src = 'http://127.0.0.1:12345/?thumb=1';
+        testAppState.thumbnailUrls.set(stuckVisiblePath, 'http://127.0.0.1:12345/?thumb=1');
+        const processNextSpy = vi.spyOn(localManager, 'processNext').mockImplementation(() => {});
+        const retried2 = checkThumbnailSelfHealing();
+        expect(retried2).toBe(0);
+        expect(processNextSpy).toHaveBeenCalledTimes(1);
+      });
+
+      it('runBatchTask should re-queue items when commit_failed is returned, and fallback after maxCommitRetries', async () => {
+        const retryPath = 'C:/test/commit_retry_ok.png';
+        const failForeverPath = 'C:/test/commit_retry_exhausted.png';
+        testAppState.viewportPathSet = new Set([retryPath]);
+        testAppState.visiblePathSet = new Set([retryPath]);
+
+        let attempt = 0;
+        window.veloceAPI.generateThumbnailBatch = vi.fn(async (paths) => {
+          attempt++;
+          if (attempt === 1) {
+            return paths.map((p) => ({ path: p, url: '', cancelled: false, commit_failed: true }));
+          }
+          return paths.map((p) => ({
+            path: p,
+            url: `http://127.0.0.1:12345/?path=${encodeURIComponent(p)}&thumb=1`,
+            cancelled: false,
+            commit_failed: false
+          }));
+        });
+
+        const localManager = new (manager.constructor)(4);
+        const runTaskSpy = vi.spyOn(localManager, 'runTask').mockImplementation(async (fp) => {
+          localManager.activeTasks.delete(fp);
+        });
+
+        // 1回目 commit_failed -> 再キュー -> 2回目成功
+        localManager.enqueuePriorityBatch([retryPath], true);
+        await new Promise((r) => setTimeout(r, 30));
+
+        expect(window.veloceAPI.generateThumbnailBatch).toHaveBeenCalledTimes(2);
+        expect(testAppState.thumbnailUrls.has(retryPath)).toBe(true);
+        expect(localManager.stats.commitRetries).toBe(1);
+        expect(runTaskSpy).not.toHaveBeenCalled();
+
+        // maxCommitRetries 超過時は無限ループせず runTask へフォールバックすること
+        testAppState.viewportPathSet = new Set([failForeverPath]);
+        testAppState.visiblePathSet = new Set([failForeverPath]);
+        window.veloceAPI.generateThumbnailBatch = vi.fn(async (paths) =>
+          paths.map((p) => ({ path: p, url: '', cancelled: false, commit_failed: true }))
+        );
+        localManager.enqueuePriorityBatch([failForeverPath], true);
+        await new Promise((r) => setTimeout(r, 50));
+
+        // 初回 + リトライ2回 = 合計3回バッチ実行後、runTask へ1回フォールバックして停止
+        expect(window.veloceAPI.generateThumbnailBatch).toHaveBeenCalledTimes(3);
+        expect(runTaskSpy).toHaveBeenCalledTimes(1);
+        expect(runTaskSpy).toHaveBeenCalledWith(failForeverPath, false);
+        expect(localManager.stats.workerFallbacks).toBe(1);
+      });
+
+      it('checkThumbnailSelfHealing should restore blank placeholder DOM even when URL is cached and queues are idle, and recover stalled batch counters', async () => {
+        const { checkThumbnailSelfHealing } = await import('../src/renderer/renderer-thumbnails.js');
+
+        const filePath = 'C:/test/blank_cached.png';
+        const cachedUrl = 'http://127.0.0.1:12345/?path=C%3A%2Ftest%2Fblank_cached.png&thumb=1';
+        window.appState = testAppState;
+        testAppState.activeCenterPane = 'grid';
+        testAppState.dragState = { isAppDragging: false };
+        testAppState.thumbnailUrls.clear();
+        testAppState.thumbnailUrls.set(filePath, cachedUrl);
+
+        const wrapper = document.createElement('div');
+        wrapper.dataset.filepath = filePath;
+        wrapper._thumbPlaceholder = true;
+        const img = document.createElement('img');
+        img.src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+        wrapper.appendChild(img);
+
+        window.uiManager = {
+          _domByPath: new Map([[filePath, wrapper]])
+        };
+
+        const localManager = new (manager.constructor)(4);
+        window.thumbnailManager = localManager;
+        window.processNextTask = vi.fn();
+
+        // アイドル状態でも _thumbPlaceholder=true の空白 DOM を検知し updateDOM で即座に再表示すること
+        const restored = checkThumbnailSelfHealing();
+        expect(restored).toBe(1);
+        expect(img.src).toBe(cachedUrl);
+        expect(wrapper._thumbPlaceholder).toBe(false);
+
+        // 優先キューが残っているのに activeTasks=0 かつ activeBatchCount が残留した停止状態を補正して再始動すること
+        localManager.priorityQueue = [{ filePath: 'C:/test/stalled.png', skipDbCheck: true }];
+        localManager.priorityQueueSet = new Set(['C:/test/stalled.png']);
+        localManager.activeBatchCount = 2;
+        localManager.activeViewportBatchCount = 2;
+        const processNextSpy = vi.spyOn(localManager, 'processNext').mockImplementation(() => {});
+
+        checkThumbnailSelfHealing();
+        expect(localManager.activeBatchCount).toBe(0);
+        expect(localManager.activeViewportBatchCount).toBe(0);
+        expect(processNextSpy).toHaveBeenCalledTimes(1);
+      });
+
+      it('updateDOM onerror should count HTTP 404 fallback in thumbnailManager.stats', () => {
+        const filePath = 'C:/test/http_404_target.png';
+        const wrapper = document.createElement('div');
+        wrapper.dataset.filepath = filePath;
+        const img = document.createElement('img');
+        wrapper.appendChild(img);
+        window.uiManager = { _domByPath: new Map([[filePath, wrapper]]) };
+        window.thumbnailManager = manager;
+        manager.stats.http404Fallbacks = 0;
+
+        Object.defineProperty(img, 'complete', { value: false, configurable: true });
+        manager.updateDOM(filePath, 'http://127.0.0.1:12345/?path=http_404_target.png&thumb=1');
+        img.onerror.call(img);
+
+        expect(manager.stats.http404Fallbacks).toBe(1);
+      });
+    });
   });
 });
 

@@ -1,6 +1,17 @@
 use crate::models::DbMsg;
 use crate::state::AppState;
 use crate::utils::normalize_unc_path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// ローカル HTTP サーバーでサムネイルキャッシュ未登録（404）応答を返した累計回数。
+/// 計測およびキャッシュ保存失敗・フォールバック多発の検知に利用する。
+static THUMBNAIL_HTTP_404_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// 累計サムネイル HTTP 404 応答回数を返す。
+#[allow(dead_code)]
+pub(crate) fn thumbnail_http_404_count() -> u64 {
+    THUMBNAIL_HTTP_404_COUNT.load(Ordering::Relaxed)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RangeSpec {
@@ -467,6 +478,12 @@ pub fn start_local_video_server(
                                 let response = build_media_get_response(mimetype, cache_control, close_connection, &cover_bytes);
                                 reader.get_mut().write_all(&response).is_ok() && reader.get_mut().flush().is_ok()
                             } else {
+                                let _total_404 = THUMBNAIL_HTTP_404_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+                                #[cfg(debug_assertions)]
+                                println!(
+                                    "[Veloce: DIAG] thumbnail HTTP 404 (total={}): path={} hash={}",
+                                    _total_404, path_str, hash_param
+                                );
                                 let not_found = if close_connection {
                                     "HTTP/1.1 404 Not Found\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
                                 } else {
@@ -526,6 +543,12 @@ pub fn start_local_video_server(
                                 let response = build_media_get_response(mimetype, cache_control, close_connection, &cache_bytes);
                                 reader.get_mut().write_all(&response).is_ok() && reader.get_mut().flush().is_ok()
                             } else {
+                                let _total_404 = THUMBNAIL_HTTP_404_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+                                #[cfg(debug_assertions)]
+                                println!(
+                                    "[Veloce: DIAG] thumbnail HTTP 404 (total={}): path={} hash={}",
+                                    _total_404, path_str, hash_param
+                                );
                                 let not_found = if close_connection {
                                     "HTTP/1.1 404 Not Found\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
                                 } else {

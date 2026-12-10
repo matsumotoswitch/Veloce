@@ -1654,11 +1654,17 @@ class UIManager {
       }
     }
 
-    // visiblePathSet を _listDomByPath から構築（既存Setを再利用してスクロール毎フレームのGC圧を根絶）
+    // visiblePathSet を最新の表示DOM（グリッド側 _domByPath とリスト側 _listDomByPath）から構築
+    // 既存 Set を再利用して GC 圧を抑えつつ、リスト描画によってグリッド側可視範囲が上書き欠落するのを防ぐ
     let visibleSet = (typeof appState !== 'undefined' && appState.visiblePathSet instanceof Set)
       ? appState.visiblePathSet
       : new Set();
     visibleSet.clear();
+    if (this._domByPath) {
+      for (const fp of this._domByPath.keys()) {
+        visibleSet.add(fp);
+      }
+    }
     if (this._listDomByPath) {
       for (const fp of this._listDomByPath.keys()) {
         visibleSet.add(fp);
@@ -1751,6 +1757,8 @@ class UIManager {
       }
       this.lastGridStartIndex = -1;
       this.lastGridEndIndex = -1;
+      this.lastGridVisibleStartIndex = -1;
+      this.lastGridVisibleEndIndex = -1;
       return;
     } else {
       const emptyContainer = container.querySelector('.empty-state-container');
@@ -1817,8 +1825,15 @@ class UIManager {
     const visibleStartIndex = Math.min(Math.max(0, appState.totalCount - 1), startRow * cols);
     const visibleEndIndex = Math.max(visibleStartIndex, Math.min(appState.totalCount - 1, ((visibleEndRow + 1) * cols) - 1));
 
-    // スクロール位置が変わっていなければスキップ
-    if (!force && this.lastGridStartIndex === startIndex && this.lastGridEndIndex === endIndex) {
+    // スクロール位置（DOM範囲および画面内表示範囲の両方）が変わっていなければスキップ
+    // バッファ範囲が同一のまま画面内表示範囲だけ移動した場合も viewportPathSet と優先度を最新化する
+    if (
+      !force &&
+      this.lastGridStartIndex === startIndex &&
+      this.lastGridEndIndex === endIndex &&
+      this.lastGridVisibleStartIndex === visibleStartIndex &&
+      this.lastGridVisibleEndIndex === visibleEndIndex
+    ) {
       return;
     }
 
@@ -1829,6 +1844,8 @@ class UIManager {
 
     this.lastGridStartIndex = startIndex;
     this.lastGridEndIndex = endIndex;
+    this.lastGridVisibleStartIndex = visibleStartIndex;
+    this.lastGridVisibleEndIndex = visibleEndIndex;
 
     const neededGridCount = endIndex - startIndex + 1;
     let items = this._getCachedWindowItems(startIndex, neededGridCount);
@@ -2047,6 +2064,7 @@ class UIManager {
       if (!img) continue;
 
       const hasCachedUrl = appState.thumbnailUrls.has(file.path);
+      const cachedUrl = hasCachedUrl ? appState.thumbnailUrls.get(file.path) : null;
       const canUseDbFastPath = !hasCachedUrl && Boolean(file.hasThumbnailCache && !(appState.rebuiltPaths && appState.rebuiltPaths.has(file.path)));
       const isQueuedOrActive = Boolean(
         tm && (
@@ -2055,11 +2073,19 @@ class UIManager {
         )
       );
       const shouldEnqueue = !hasCachedUrl && !canUseDbFastPath && !isQueuedOrActive;
+      const isItemInViewport = i >= visibleStartIndex && i <= visibleEndIndex;
+      const needsCachedSync = Boolean(hasCachedUrl && img.src !== cachedUrl);
 
-      if (img.dataset.currentSrc !== file.path || img.classList.contains('loading') || shouldEnqueue) {
+      if (!hasCachedUrl && !canUseDbFastPath && isItemInViewport && !wrapper.classList.contains('loading')) {
+        wrapper.classList.add('loading');
+        img.classList.add('loading');
+      }
+
+      if (img.dataset.currentSrc !== file.path || img.classList.contains('loading') || shouldEnqueue || needsCachedSync) {
         img.dataset.currentSrc = file.path;
 
         if (hasCachedUrl) {
+          wrapper._thumbPlaceholder = false;
           const targetUrl = appState.thumbnailUrls.get(file.path);
           // O(1) LRU 更新: 参照されたエントリを Map 末尾（MRU）へ移動
           appState.thumbnailUrls.delete(file.path);
@@ -2098,12 +2124,19 @@ class UIManager {
               } else {
                 // 静止画像の場合、破損URLをキャッシュから削除し、ブラウザ破損アイコン表示を防ぐため
                 // プレースホルダにリセットした上で再生成キューへ委譲する
+                wrapper._thumbPlaceholder = true;
                 this.src = PLACEHOLDER_GIF_URL;
                 if (window.appState && window.appState.thumbnailUrls) {
                   window.appState.thumbnailUrls.delete(file.path);
                 }
                 if (window.thumbnailManager) {
+                  if (typeof window.thumbnailManager.recordHttp404Fallback === 'function') {
+                    window.thumbnailManager.recordHttp404Fallback(file.path);
+                  }
                   window.thumbnailManager.enqueuePriority(file.path);
+                }
+                if (typeof window.scheduleThumbnailSelfHealing === 'function') {
+                  window.scheduleThumbnailSelfHealing(1500);
                 }
               }
             };
@@ -2120,6 +2153,7 @@ class UIManager {
           }
           if (typeof window.markThumbnailCompleted === 'function') window.markThumbnailCompleted(file.path);
         } else if (canUseDbFastPath) {
+          wrapper._thumbPlaceholder = false;
           const hashParam = file.hashKey ? `&hash=${encodeURIComponent(file.hashKey)}` : '';
           const tokenParam = window.videoServerToken ? `&token=${encodeURIComponent(window.videoServerToken)}` : '';
           const url = window.videoServerPort
@@ -2146,12 +2180,19 @@ class UIManager {
               wrapper.classList.remove('loading');
               // 404/破損URLでブラウザの壊れた画像アイコンが表示され続けるのを防ぐため、
               // プレースホルダにリセットした上で再生成キューへ委譲する
+              wrapper._thumbPlaceholder = true;
               this.src = PLACEHOLDER_GIF_URL;
               if (window.appState && window.appState.thumbnailUrls) {
                 window.appState.thumbnailUrls.delete(file.path);
               }
               if (window.thumbnailManager) {
+                if (typeof window.thumbnailManager.recordHttp404Fallback === 'function') {
+                  window.thumbnailManager.recordHttp404Fallback(file.path);
+                }
                 window.thumbnailManager.enqueuePriority(file.path);
+              }
+              if (typeof window.scheduleThumbnailSelfHealing === 'function') {
+                window.scheduleThumbnailSelfHealing(1500);
               }
             };
             if (img.complete) {
@@ -2167,6 +2208,7 @@ class UIManager {
           }
           if (typeof window.markThumbnailCompleted === 'function') window.markThumbnailCompleted(file.path);
         } else {
+          wrapper._thumbPlaceholder = true;
           if (img.src !== PLACEHOLDER_GIF_URL) {
             img.src = PLACEHOLDER_GIF_URL;
           }
@@ -2180,6 +2222,7 @@ class UIManager {
     }
 
     // DOMプールの余分な要素を非表示にして使い回す（GCとReflowの発生を抑える）
+    // 上のループで新しいスロットへ移管済みのパスを誤削除しないよう、所有権（=== unusedWrapper）を必ず確認する
     const currentChildrenCount = content.children.length;
     for (let i = targetCount; i < currentChildrenCount; i++) {
       const unusedWrapper = content.children[i];
@@ -2187,11 +2230,19 @@ class UIManager {
         unusedWrapper.style.display = 'none';
         domStructureChanged = true;
         if (unusedWrapper.dataset.filepath && this._domByPath) {
-          this._domByPath.delete(unusedWrapper.dataset.filepath);
+          if (this._domByPath.get(unusedWrapper.dataset.filepath) === unusedWrapper) {
+            this._domByPath.delete(unusedWrapper.dataset.filepath);
+          }
           unusedWrapper.dataset.filepath = '';
         }
         // querySelectorの誤爆（古いindexがヒットする）を防ぐためクリア
         unusedWrapper.dataset.index = '';
+        const unusedImg = unusedWrapper.children ? unusedWrapper.children[0] : null;
+        if (unusedImg) {
+          if (unusedImg.dataset) unusedImg.dataset.currentSrc = '';
+          unusedImg.onload = null;
+          unusedImg.onerror = null;
+        }
       }
     }
 
@@ -2256,6 +2307,10 @@ class UIManager {
 
     // 画像読み込みタスクをキック
     if (typeof window.processNextTask === 'function') window.processNextTask();
+    // スクロール静止後に未反映の空白要素や停止キューがないかを 1 回だけ自己修復チェック（デバウンス）
+    if (typeof window.scheduleThumbnailSelfHealing === 'function') {
+      window.scheduleThumbnailSelfHealing(2500);
+    }
     }, force);
   }
 

@@ -447,6 +447,7 @@ export async function rebuildSelectedCache() {
           const wrapper = uiMgr._domByPath.get(p);
           if (wrapper) {
             wrapper.classList.add('loading');
+            wrapper._thumbPlaceholder = true;
             const img = wrapper.children ? wrapper.children[0] : null;
             if (img) {
               img.dataset.currentSrc = '';
@@ -457,17 +458,30 @@ export async function rebuildSelectedCache() {
         }
       });
 
-      if (window.thumbnailManager) window.thumbnailManager.unshiftPreload(pathsToRebuild);
+      if (typeof uiManager.invalidateItemWindowCache === 'function') {
+        uiManager.invalidateItemWindowCache();
+      }
+      if (typeof uiManager.updateVirtualGrid === 'function') {
+        await uiManager.updateVirtualGrid(true);
+      }
+
+      if (window.thumbnailManager) {
+        if (typeof window.thumbnailManager.enqueueRebuild === 'function') {
+          window.thumbnailManager.enqueueRebuild(pathsToRebuild);
+        } else if (typeof window.thumbnailManager.unshiftPreload === 'function') {
+          window.thumbnailManager.unshiftPreload(pathsToRebuild);
+        }
+      }
 
       if (typeof window.updateThumbnailToast === 'function') window.updateThumbnailToast();
       if (typeof window.processNextTask === 'function') window.processNextTask();
     } else {
       uiManager.showToast("エラー: APIが見つかりません", 5000, 'error');
+      if (typeof uiManager.updateVirtualGrid === 'function') {
+        uiManager.updateVirtualGrid(true);
+      }
     }
 
-    if (typeof uiManager.updateVirtualGrid === 'function') {
-      uiManager.updateVirtualGrid(true);
-    }
     if (typeof uiManager.updateVirtualList === 'function') {
       uiManager.updateVirtualList(true);
     }

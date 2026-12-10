@@ -424,4 +424,40 @@ describe('Renderer File Operations (renderer-file-ops.js)', () => {
       expect(refreshFileList).toHaveBeenCalledTimes(1);
     });
   });
+
+  describe('rebuildSelectedCache', () => {
+    it('should invalidate window cache, refresh grid, and enqueue selected paths into dedicated rebuild queue', async () => {
+      appState.selection.add(0);
+      appState.selection.add(1);
+      appState.thumbnailUrls.set('C:\\test\\dir\\file0.png', 'http://127.0.0.1:12345/?thumb=1');
+      appState.rebuiltPaths = null;
+
+      const callOrder = [];
+      uiManager.invalidateItemWindowCache = vi.fn(() => callOrder.push('invalidate'));
+      uiManager.updateVirtualGrid = vi.fn(async () => callOrder.push('grid'));
+      uiManager.updateVirtualList = vi.fn(async () => callOrder.push('list'));
+      window.thumbnailManager = {
+        remove: vi.fn(),
+        enqueueRebuild: vi.fn(() => callOrder.push('enqueueRebuild')),
+        unshiftPreload: vi.fn()
+      };
+      window.updateThumbnailToast = vi.fn();
+      window.processNextTask = vi.fn();
+
+      await rebuildSelectedCache();
+
+      expect(window.veloceAPI.clearMetadataCache).toHaveBeenCalledWith([
+        'C:\\test\\dir\\file0.png',
+        'C:\\test\\dir\\file1.png'
+      ]);
+      expect(window.thumbnailManager.enqueueRebuild).toHaveBeenCalledWith([
+        'C:\\test\\dir\\file0.png',
+        'C:\\test\\dir\\file1.png'
+      ]);
+      expect(window.thumbnailManager.unshiftPreload).not.toHaveBeenCalled();
+      expect(callOrder.slice(0, 3)).toEqual(['invalidate', 'grid', 'enqueueRebuild']);
+      expect(appState.rebuiltPaths.has('C:\\test\\dir\\file0.png')).toBe(true);
+      expect(appState.rebuiltPaths.has('C:\\test\\dir\\file1.png')).toBe(true);
+    });
+  });
 });

@@ -31,7 +31,13 @@ pub(crate) async fn get_full_metadata_batch(
             }
             metas.push(meta);
         }
-        let _ = commit_pending_metadata_batch(&db_conn_clone, &pending_rows);
+        if let Err(err) = commit_pending_metadata_batch(&db_conn_clone, &pending_rows) {
+            eprintln!(
+                "[Veloce: ERROR] commit_pending_metadata_batch failed (count={}): {}",
+                pending_rows.len(),
+                err
+            );
+        }
         metas
     })
     .await

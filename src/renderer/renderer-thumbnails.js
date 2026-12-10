@@ -707,6 +707,9 @@ export class ThumbnailQueueManager {
     // priorityQueue: 重複チェックをO(1)にするため Set＋配列のペアで管理
     this.priorityQueue = [];
     this.priorityQueueSet = new Set();
+    // rebuildQueue: キャッシュ再構築専用キュー（通常プリロード追従の resetPreload で破棄されず、clear でのみ破棄する）
+    this.rebuildQueue = [];
+    this.rebuildQueueSet = new Set();
     this.preloadQueue = [];
     this.isProcessing = false;
     this.abortController = new AbortController();
@@ -731,6 +734,24 @@ export class ThumbnailQueueManager {
     this.batchSize = 8;
     this.activeViewportBatchCount = 0;
     this.activeBackgroundBatchCount = 0;
+    this._commitRetryMap = new Map();
+    this.maxCommitRetries = 2;
+    this.stats = {
+      http404Fallbacks: 0,
+      workerFallbacks: 0,
+      commitRetries: 0
+    };
+  }
+
+  /**
+   * ローカル HTTP サーバーの 404 等によるサムネイル読み込み失敗フォールバック件数を記録する。
+   * @param {string} [_filePath]
+   */
+  recordHttp404Fallback(_filePath) {
+    if (!this.stats) {
+      this.stats = { http404Fallbacks: 0, workerFallbacks: 0, commitRetries: 0 };
+    }
+    this.stats.http404Fallbacks++;
   }
 
   enqueuePriority(filePath, skipDbCheck = false) {
@@ -812,7 +833,8 @@ export class ThumbnailQueueManager {
     if (!validPathSet || validPathSet.size === 0) return;
     if (this.priorityQueue.length === 0) return;
 
-    let purgedCount = 0;
+    let removedFromQueueCount = 0;
+    let trackedPurgedCount = 0;
     const newQueue = [];
     for (let i = 0; i < this.priorityQueue.length; i++) {
       const req = this.priorityQueue[i];
@@ -820,16 +842,20 @@ export class ThumbnailQueueManager {
         newQueue.push(req);
       } else {
         this.priorityQueueSet.delete(req.filePath);
-        if (this._trackedPaths && this._trackedPaths.has(req.filePath)) {
+        removedFromQueueCount++;
+        const isTrackedRebuild = Boolean(this.rebuildQueueSet && this.rebuildQueueSet.has(req.filePath));
+        if (!isTrackedRebuild && this._trackedPaths && this._trackedPaths.has(req.filePath)) {
           this._trackedPaths.delete(req.filePath);
-          purgedCount++;
+          trackedPurgedCount++;
         }
       }
     }
 
-    if (purgedCount > 0) {
+    if (removedFromQueueCount > 0) {
       this.priorityQueue = newQueue;
-      this.totalEnqueued = Math.max(this.completedCount, this.totalEnqueued - purgedCount);
+    }
+    if (trackedPurgedCount > 0) {
+      this.totalEnqueued = Math.max(this.completedCount, this.totalEnqueued - trackedPurgedCount);
       this.updateProgressBar();
     }
   }
@@ -843,6 +869,8 @@ export class ThumbnailQueueManager {
   clear() {
     this.priorityQueue = [];
     this.priorityQueueSet.clear();
+    this.rebuildQueue = [];
+    this.rebuildQueueSet.clear();
     this.preloadQueue = [];
     this.totalEnqueued = 0;
     this.completedCount = 0;
@@ -874,9 +902,38 @@ export class ThumbnailQueueManager {
     this.activeViewportBatchCount = 0;
     this.activeBackgroundBatchCount = 0;
     if (this._dirtyTasks) this._dirtyTasks.clear();
+    if (this._commitRetryMap) this._commitRetryMap.clear();
     if (typeof window.debouncedUpdateSmartFolderCounts === 'function') {
       window.debouncedUpdateSmartFolderCounts();
     }
+  }
+
+  /**
+   * キャッシュ再構築対象のファイルパス群を専用キュー（rebuildQueue）へ登録します。
+   * 通常プリロード追従の resetPreload() では破棄されず、フォルダ移動等の clear() でのみ破棄されます。
+   * @param {Array<string|{filePath: string}>} paths - 再構築対象パスの配列
+   */
+  enqueueRebuild(paths) {
+    if (!Array.isArray(paths) || paths.length === 0) return;
+    let added = false;
+    for (let i = 0; i < paths.length; i++) {
+      const item = paths[i];
+      const p = typeof item === 'string' ? item : item?.filePath;
+      if (!p || appState.thumbnailUrls.has(p)) continue;
+      if (!this.rebuildQueueSet.has(p)) {
+        this.rebuildQueueSet.add(p);
+        this.rebuildQueue.push(p);
+      }
+      if (!this._trackedPaths.has(p)) {
+        this._trackedPaths.add(p);
+        this.totalEnqueued++;
+        added = true;
+      }
+    }
+    if (added) {
+      this.updateProgressBar();
+    }
+    this.processNext();
   }
 
   unshiftPreload(paths) {
@@ -942,6 +999,10 @@ export class ThumbnailQueueManager {
   remove(filePath) {
     this.priorityQueue = this.priorityQueue.filter(req => req.filePath !== filePath);
     this.priorityQueueSet.delete(filePath);
+    if (this.rebuildQueueSet && this.rebuildQueueSet.has(filePath)) {
+      this.rebuildQueueSet.delete(filePath);
+      this.rebuildQueue = this.rebuildQueue.filter(p => (typeof p === 'string' ? p : p.filePath) !== filePath);
+    }
     this.preloadQueue = this.preloadQueue.filter(p => (typeof p === 'string' ? p : p.filePath) !== filePath);
     if (this._trackedPaths && this._trackedPaths.has(filePath)) {
       this._trackedPaths.delete(filePath);
@@ -955,13 +1016,16 @@ export class ThumbnailQueueManager {
     if (this._retryMap) {
       this._retryMap.delete(filePath);
     }
+    if (this._commitRetryMap) {
+      this._commitRetryMap.delete(filePath);
+    }
 
     // 実行中のタスクがある場合、dirty フラグを立てて完了後に再キューさせる
+    // activeBatchPaths はバッチ完了時に activeTasks と対で解放し、実行中の枠集計の不整合を防ぐ
     if (this.activeTasks.has(filePath)) {
       if (!this._dirtyTasks) this._dirtyTasks = new Set();
       this._dirtyTasks.add(filePath);
-    }
-    if (this.activeBatchPaths) {
+    } else if (this.activeBatchPaths) {
       this.activeBatchPaths.delete(filePath);
     }
   }
@@ -974,13 +1038,14 @@ export class ThumbnailQueueManager {
       // updateVirtualGrid() で同期した appState.viewportPathSet (現在画面内の要素) と appState.visiblePathSet (バッファ含む要素)
       const viewportPaths = appState.viewportPathSet || new Set();
       const visiblePaths = appState.visiblePathSet || new Set();
+      const hasNativeBatch = Boolean(window.veloceAPI && typeof window.veloceAPI.generateThumbnailBatch === 'function');
 
       // Phase 4: Rust 側並列バッチ生成 (generateThumbnailBatch) ファストパス
       // - 画面内アイテム (score 0): viewportBatchSize 件ごとのチャンクに分割し、画面上の並び順を保ったまま
       //   maxBatchConcurrency 本まで並行投入する。チャンク単位で結果が返るため、画面先頭から順次表示される。
-      // - 画面外アイテム (score 1, 2) およびプリロード: 画面内アイテムの未着手・処理中がいずれも無い場合に限り、
+      // - 画面外アイテム (score 1, 2)・再構築キュー・プリロード: 画面内アイテムの未着手・処理中がいずれも無い場合に限り、
       //   batchSize 件のバッチを1本だけ投入する。
-      if (window.veloceAPI && typeof window.veloceAPI.generateThumbnailBatch === 'function' && this.activeBatchCount < this.maxBatchConcurrency) {
+      if (hasNativeBatch && this.activeBatchCount < this.maxBatchConcurrency) {
         const remainingPriority = [];
 
         const getPriorityScore = (fp) => {
@@ -1034,7 +1099,7 @@ export class ThumbnailQueueManager {
         }
         const leftoverViewport = viewportCandidates.slice(viewportCursor);
 
-        // 画面外アイテム: 画面内アイテムが未着手・処理中ともに無い場合のみ1本投入し、プリロードから補充する
+        // 画面外アイテム: 画面内アイテムが未着手・処理中ともに無い場合のみ1本投入し、再構築キュー -> プリロードの順に補充する
         let leftoverOther = otherCandidates;
         const canRunBackground = viewportCandidates.length === 0 &&
           this.activeViewportBatchCount === 0 &&
@@ -1043,10 +1108,44 @@ export class ThumbnailQueueManager {
         if (canRunBackground) {
           const bgItems = otherCandidates.slice(0, this.batchSize);
           leftoverOther = otherCandidates.slice(this.batchSize);
+          const bgPathSet = new Set();
+          for (let i = 0; i < bgItems.length; i++) bgPathSet.add(bgItems[i].filePath);
 
+          // 1. キャッシュ再構築専用キューから優先補充（画面内優先で先に生成済みの項目は掃除し、処理中は完了まで保持）
+          if (this.rebuildQueue && this.rebuildQueue.length > 0) {
+            const remainingRebuild = [];
+            for (let i = 0; i < this.rebuildQueue.length; i++) {
+              const item = this.rebuildQueue[i];
+              const p = typeof item === 'string' ? item : item.filePath;
+              if (appState.thumbnailUrls.has(p)) {
+                if (this.rebuildQueueSet) this.rebuildQueueSet.delete(p);
+                if (this._trackedPaths && this._trackedPaths.has(p)) {
+                  this._trackedPaths.delete(p);
+                  this.completedCount++;
+                  this.updateProgressBar();
+                }
+                if (typeof window.markThumbnailCompleted === 'function') {
+                  window.markThumbnailCompleted(p);
+                }
+              } else if (!isVideoFile(p) && bgItems.length < this.batchSize) {
+                if (this.activeTasks.has(p)) {
+                  remainingRebuild.push(item);
+                } else if (!bgPathSet.has(p)) {
+                  if (this.rebuildQueueSet) this.rebuildQueueSet.delete(p);
+                  bgItems.push({ filePath: p, skipDbCheck: true });
+                  bgPathSet.add(p);
+                } else {
+                  if (this.rebuildQueueSet) this.rebuildQueueSet.delete(p);
+                }
+              } else {
+                remainingRebuild.push(item);
+              }
+            }
+            this.rebuildQueue = remainingRebuild;
+          }
+
+          // 2. 通常プリロードキューから補充
           if (bgItems.length < this.batchSize && this.preloadQueue.length > 0) {
-            const bgPathSet = new Set();
-            for (let i = 0; i < bgItems.length; i++) bgPathSet.add(bgItems[i].filePath);
             const remainingPreload = [];
             for (let i = 0; i < this.preloadQueue.length; i++) {
               const item = this.preloadQueue[i];
@@ -1104,35 +1203,39 @@ export class ThumbnailQueueManager {
         }
       }
 
+      // 個別タスク起動ループ:
+      // Rust 側バッチ生成が利用可能な環境では静止画をバッチ経路へ一本化し、
+      // バッチ枠待機中の静止画が JS ワーカー（OffscreenCanvas / 非同期保存）へ漏れ出て競合するのを防ぐ。
+      const canRunIndividualTask = (fp) => (hasNativeBatch ? (isVideoFile(fp) && (this.activeVideoTasks ? this.activeVideoTasks.size : 0) < this.maxVideoConcurrency) : (!isVideoFile(fp) || (this.activeVideoTasks ? this.activeVideoTasks.size : 0) < this.maxVideoConcurrency));
+
       while ((this.activeTasks.size - (this.activeBatchPaths ? this.activeBatchPaths.size : 0)) < this.concurrency) {
         let targetFile = null;
         let targetSkipDbCheck = false;
-        const isVideoSlotAvailable = (this.activeVideoTasks ? this.activeVideoTasks.size : 0) < this.maxVideoConcurrency;
 
         // 1. Priority Queue
         if (this.priorityQueue.length > 0) {
           appState.isPreloadRunning = false;
 
-          // 最優先: 現在画面内に表示されているアイテム（始点: 画面先頭ファイル）かつ動画枠上限に達していないもの
-          let targetIndex = this.priorityQueue.findIndex(req => 
-            viewportPaths.has(req.filePath) && (!isVideoFile(req.filePath) || isVideoSlotAvailable)
+          // 最優先: 現在画面内に表示されているアイテム（始点: 画面先頭ファイル）かつ実行可能スロットがあるもの
+          let targetIndex = this.priorityQueue.findIndex(req =>
+            viewportPaths.has(req.filePath) && canRunIndividualTask(req.filePath)
           );
-          
-          // 画面内に無ければ、バッファ領域（visiblePaths）かつ動画枠上限に達していないものを探す
+
+          // 画面内に無ければ、バッファ領域（visiblePaths）かつ実行可能スロットがあるものを探す
           if (targetIndex === -1) {
-            targetIndex = this.priorityQueue.findIndex(req => 
-              visiblePaths.has(req.filePath) && (!isVideoFile(req.filePath) || isVideoSlotAvailable)
+            targetIndex = this.priorityQueue.findIndex(req =>
+              visiblePaths.has(req.filePath) && canRunIndividualTask(req.filePath)
             );
           }
 
           // バッファ領域にも無ければ、キュー内のスロット利用可能な先頭タスク
           if (targetIndex === -1) {
-            targetIndex = this.priorityQueue.findIndex(req => 
-              !isVideoFile(req.filePath) || isVideoSlotAvailable
+            targetIndex = this.priorityQueue.findIndex(req =>
+              canRunIndividualTask(req.filePath)
             );
           }
 
-          // 優先キュー内の残タスクがすべて動画であり、動画並行枠の上限に達している場合は待機
+          // 個別タスクとして実行可能な優先タスクが無い場合（バッチ待機中の静止画または動画枠満杯）は待機
           if (targetIndex === -1) {
             break;
           }
@@ -1154,7 +1257,7 @@ export class ThumbnailQueueManager {
 
           const req = this.priorityQueue.splice(targetIndex, 1)[0];
           this.priorityQueueSet.delete(req.filePath); // Set との整合性を維持
-          
+
           if (appState.thumbnailUrls.has(req.filePath)) {
             if (this._trackedPaths && this._trackedPaths.has(req.filePath)) {
               this._trackedPaths.delete(req.filePath);
@@ -1166,6 +1269,39 @@ export class ThumbnailQueueManager {
           }
           targetFile = req.filePath;
           targetSkipDbCheck = !!req.skipDbCheck;
+        }
+        // 1b. Rebuild Queue (キャッシュ再構築専用キュー: 動画ファイルおよび非バッチ環境でのフォールバック消化)
+        else if (this.rebuildQueue && this.rebuildQueue.length > 0) {
+          const bgLimit = Math.max(2, this.concurrency - 4);
+          if (this.activeTasks.size >= bgLimit) {
+            break;
+          }
+          let found = false;
+          for (let i = 0; i < this.rebuildQueue.length; i++) {
+            const item = this.rebuildQueue[i];
+            const p = typeof item === 'string' ? item : item.filePath;
+            if (appState.thumbnailUrls.has(p)) {
+              this.rebuildQueue.splice(i, 1);
+              i--;
+              if (this.rebuildQueueSet) this.rebuildQueueSet.delete(p);
+              if (this._trackedPaths && this._trackedPaths.has(p)) {
+                this._trackedPaths.delete(p);
+                this.completedCount++;
+                this.updateProgressBar();
+              }
+              if (typeof window.markThumbnailCompleted === 'function') window.markThumbnailCompleted(p);
+            } else if (!this.activeTasks.has(p) && canRunIndividualTask(p)) {
+              targetFile = p;
+              targetSkipDbCheck = true;
+              this.rebuildQueue.splice(i, 1);
+              if (this.rebuildQueueSet) this.rebuildQueueSet.delete(p);
+              found = true;
+              break;
+            }
+          }
+          if (!found) {
+            break;
+          }
         }
         // 2. Preload Fetching (現在位置から前方への先回り取得)
         else if (this.preloadQueue.length === 0 && (!this._preloadWrapped ? appState.preloadCursor < appState.totalCount : appState.preloadCursor < (this._preloadAnchor || 0))) {
@@ -1243,14 +1379,12 @@ export class ThumbnailQueueManager {
                 this.updateProgressBar();
               }
               if (typeof window.markThumbnailCompleted === 'function') window.markThumbnailCompleted(p);
-            } else if (!this.activeTasks.has(p)) {
-              if (!isVideoFile(p) || isVideoSlotAvailable) {
-                targetFile = p;
-                targetSkipDbCheck = skip;
-                this.preloadQueue.splice(i, 1);
-                found = true;
-                break;
-              }
+            } else if (!this.activeTasks.has(p) && canRunIndividualTask(p)) {
+              targetFile = p;
+              targetSkipDbCheck = skip;
+              this.preloadQueue.splice(i, 1);
+              found = true;
+              break;
             }
           }
           if (!found) {
@@ -1274,15 +1408,16 @@ export class ThumbnailQueueManager {
         // 個別タスクを非同期で起動（完了次第 updateDOM → processNext を呼ぶ）
         this.runTask(targetFile, targetSkipDbCheck);
       }
-      
+
       // キューが完全に空になり、かつ全件のフェッチも終了していれば「完了」とみなして件数を同期
       const isPreloadAllFinished = (this._preloadWrapped || (this._preloadAnchor || 0) === 0)
         ? appState.preloadCursor >= (this._preloadWrapped ? (this._preloadAnchor || 0) : appState.totalCount)
         : false;
 
-      if (this.priorityQueue.length === 0 && 
-          this.preloadQueue.length === 0 && 
-          this.activeTasks.size === 0 && 
+      if (this.priorityQueue.length === 0 &&
+          (!this.rebuildQueue || this.rebuildQueue.length === 0) &&
+          this.preloadQueue.length === 0 &&
+          this.activeTasks.size === 0 &&
           isPreloadAllFinished) {
         appState.isPreloadRunning = false;
         if (typeof window.debouncedUpdateSmartFolderCounts === 'function') {
@@ -1340,11 +1475,14 @@ export class ThumbnailQueueManager {
 
       const resultMap = new Map();
       const cancelledSet = new Set();
+      const commitFailedSet = new Set();
       if (Array.isArray(results)) {
         for (const res of results) {
           if (!res || !res.path) continue;
           if (res.cancelled) {
             cancelledSet.add(res.path);
+          } else if (res.commit_failed) {
+            commitFailedSet.add(res.path);
           } else if (res.url) {
             resultMap.set(res.path, res.url);
           }
@@ -1374,7 +1512,25 @@ export class ThumbnailQueueManager {
           continue;
         }
 
+        if (!url && commitFailedSet.has(filePath)) {
+          // DB 一括保存に失敗したアイテム: 一時ロック等の可能性を考慮し上限まで優先キューへ再投入する
+          const retryCount = (this._commitRetryMap ? this._commitRetryMap.get(filePath) : 0) || 0;
+          if (retryCount < (this.maxCommitRetries || 2)) {
+            if (!this._commitRetryMap) this._commitRetryMap = new Map();
+            this._commitRetryMap.set(filePath, retryCount + 1);
+            if (this.stats) this.stats.commitRetries++;
+            if (requeueItemToPriority(filePath)) {
+              requeued = true;
+            }
+            continue;
+          }
+          if (this._commitRetryMap) this._commitRetryMap.delete(filePath);
+          failedItems.push(item);
+          continue;
+        }
+
         if (url) {
+          if (this._commitRetryMap) this._commitRetryMap.delete(filePath);
           this.activeTasks.delete(filePath);
           if (this.activeBatchPaths) this.activeBatchPaths.delete(filePath);
 
@@ -1428,6 +1584,7 @@ export class ThumbnailQueueManager {
       for (const item of failedItems) {
         if (this.activeBatchPaths) this.activeBatchPaths.delete(item.filePath);
         if (!signal.aborted) {
+          if (this.stats) this.stats.workerFallbacks++;
           this.runTask(item.filePath, false);
         } else {
           this.activeTasks.delete(item.filePath);
@@ -1452,6 +1609,7 @@ export class ThumbnailQueueManager {
           continue;
         }
         if (!signal.aborted) {
+          if (this.stats) this.stats.workerFallbacks++;
           this.runTask(filePath, false);
         } else {
           this.activeTasks.delete(filePath);
@@ -1699,13 +1857,18 @@ export class ThumbnailQueueManager {
     }
 
     if (wrapper) {
+      wrapper._thumbPlaceholder = url === PLACEHOLDER_GIF_URL;
       const img = wrapper.children[0]; // .thumbnail-img
       if (img) {
+        if (img.dataset) {
+          img.dataset.currentSrc = filePath;
+        }
         img.src = url;
         img.classList.toggle('audio-placeholder', url === AUDIO_PLACEHOLDER_URL);
-        const normWrapper = (wrapper.dataset.filepath || '').replace(/\\/g, '/').toLowerCase();
+        // DOM プール再利用後に旧画像の onload / onerror が遅延発火した場合の誤適用を防ぐため、
+        // 発火時点の wrapper.dataset.filepath を動的に照合する
         const normTarget = (filePath || '').replace(/\\/g, '/').toLowerCase();
-        const isMatch = () => normWrapper === normTarget;
+        const isMatch = () => (wrapper.dataset.filepath || '').replace(/\\/g, '/').toLowerCase() === normTarget;
 
         if (img.complete && img.naturalWidth > 0) {
           if (isMatch()) {
@@ -1741,10 +1904,14 @@ export class ThumbnailQueueManager {
             if (appState && appState.thumbnailUrls) {
               appState.thumbnailUrls.delete(filePath);
             }
+            if (window.thumbnailManager && typeof window.thumbnailManager.recordHttp404Fallback === 'function') {
+              window.thumbnailManager.recordHttp404Fallback(filePath);
+            }
             const fallback = window.veloceAPI.convertFileSrc(filePath);
             if (this.src !== fallback && !this.src.startsWith('asset://')) {
               this.src = fallback;
             } else {
+              wrapper._thumbPlaceholder = true;
               this.src = PLACEHOLDER_GIF_URL;
             }
             if (typeof scheduleThumbnailSelfHealing === 'function') {
@@ -1782,19 +1949,23 @@ export function checkThumbnailSelfHealing() {
   const tm = window.thumbnailManager;
   if (!tm) return 0;
 
-  // 優先キューに既にタスクが積まれている場合は、現在キュー処理中であるため早期リターン
-  if (tm.priorityQueue && tm.priorityQueue.length > 0) return 0;
-
   const urls = (state && state.thumbnailUrls) || (appState && appState.thumbnailUrls);
   const PLACEHOLDER_GIF_PREFIX = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP';
+  const hasPendingPriority = Boolean(tm.priorityQueue && tm.priorityQueue.length > 0);
+  const hasPendingRebuild = Boolean(tm.rebuildQueue && tm.rebuildQueue.length > 0);
+  const hasPendingPreload = Boolean(tm.preloadQueue && tm.preloadQueue.length > 0);
+  const hasActiveTasks = Boolean(tm.activeTasks && tm.activeTasks.size > 0);
 
   // 全可視サムネイルが既に正常URLを保持しており、かつ未解決タスクがないアイドル時はDOM走査をスキップ
-  // （DOMのchildrenへのアクセスを行わずに早期リターンし、アイドル時の不要Reflow/GCを根絶）
-  if (urls && (!tm.preloadQueue || tm.preloadQueue.length === 0) && tm.activeTasks && tm.activeTasks.size === 0) {
+  // （DOMのchildrenへのアクセスを行わずに早期リターンし、アイドル時の不要Reflow/GCを根絶。
+  //   ただし wrapper が loading またはプレースホルダ状態のまま取り残されている場合は必ず詳細検査へ進む）
+  if (urls && !hasPendingPriority && !hasPendingRebuild && !hasPendingPreload && !hasActiveTasks) {
     let allHealthy = true;
-    for (const path of window.uiManager._domByPath.keys()) {
+    for (const [path, wrapper] of window.uiManager._domByPath.entries()) {
       const url = urls.get(path);
-      if (!url || url === BROKEN_MP4_FALLBACK_URL) {
+      const isWrapperLoading = Boolean(wrapper && wrapper.classList && typeof wrapper.classList.contains === 'function' && wrapper.classList.contains('loading'));
+      const isWrapperPlaceholder = Boolean(wrapper && wrapper._thumbPlaceholder);
+      if (!url || url === BROKEN_MP4_FALLBACK_URL || isWrapperLoading || isWrapperPlaceholder) {
         allHealthy = false;
         break;
       }
@@ -1811,11 +1982,19 @@ export function checkThumbnailSelfHealing() {
     const isAudioPlaceholder = isAudioFile(path) && img.src === AUDIO_PLACEHOLDER_URL;
     const isSvgFallback = !isAudioPlaceholder && img.src && img.src.startsWith('data:image/svg+xml');
     const hasRegisteredUrl = Boolean(urls && urls.has(path));
-    const isGifPlaceholder = !hasRegisteredUrl && Boolean(img.src && img.src.startsWith(PLACEHOLDER_GIF_PREFIX));
+    const isGifPlaceholder = Boolean(img.src && img.src.startsWith(PLACEHOLDER_GIF_PREFIX));
     const isBrokenImage = img.complete && img.naturalWidth === 0 && Boolean(img.src && !img.src.startsWith(PLACEHOLDER_GIF_PREFIX));
 
     if (isStuckLoading || isSvgFallback || isGifPlaceholder || isBrokenImage) {
-      if (!tm.activeTasks || !tm.activeTasks.has(path)) {
+      const isInActive = Boolean(tm.activeTasks && tm.activeTasks.has(path));
+      const isInPriority = Boolean(tm.priorityQueueSet && tm.priorityQueueSet.has(path));
+      if (!isInActive && !isInPriority) {
+        // キャッシュURLは既に確定しているのにDOMのみプレースホルダのまま残っている場合は即時DOM同期する
+        if (hasRegisteredUrl && isGifPlaceholder && !isBrokenImage && typeof tm.updateDOM === 'function') {
+          tm.updateDOM(path, urls.get(path));
+          retryCount++;
+          continue;
+        }
         if (window.appState && window.appState.thumbnailUrls) {
           window.appState.thumbnailUrls.delete(path);
         }
@@ -1823,6 +2002,7 @@ export function checkThumbnailSelfHealing() {
           appState.thumbnailUrls.delete(path);
         }
         if (isBrokenImage && typeof PLACEHOLDER_GIF_URL !== 'undefined') {
+          wrapper._thumbPlaceholder = true;
           img.src = PLACEHOLDER_GIF_URL;
         }
         tm.enqueuePriority(path);
@@ -1831,9 +2011,26 @@ export function checkThumbnailSelfHealing() {
     }
   }
 
-  if (retryCount > 0 && typeof window.processNextTask === 'function') {
-    window.processNextTask();
+  if (retryCount > 0) {
+    if (typeof window.processNextTask === 'function') {
+      window.processNextTask();
+    } else if (typeof tm.processNext === 'function') {
+      tm.processNext();
+    }
     console.info(`[Self-Healing] Automatically retried ${retryCount} missing/broken thumbnails on screen.`);
+  } else if ((hasPendingPriority || hasPendingRebuild) && !hasActiveTasks) {
+    // 優先キューまたは再構築キューに未処理タスクが残っているにもかかわらず実行が停止している場合は
+    // バッチ枠カウンタ不整合を自己補正した上で再始動する
+    if (typeof tm.activeBatchCount === 'number' && tm.activeBatchCount > 0) {
+      tm.activeBatchCount = 0;
+      tm.activeViewportBatchCount = 0;
+      tm.activeBackgroundBatchCount = 0;
+    }
+    if (typeof tm.processNext === 'function') {
+      tm.processNext();
+    } else if (typeof window.processNextTask === 'function') {
+      window.processNextTask();
+    }
   }
   return retryCount;
 }
