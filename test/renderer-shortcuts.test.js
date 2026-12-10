@@ -363,6 +363,67 @@ describe('Renderer Global Shortcuts & Focus Management', () => {
       expect(uiManager.updateSelectionUI).toHaveBeenCalled();
     });
 
+    it('should render multiple selection summary and cancel pending single inspector debounce on Ctrl+A', async () => {
+      vi.useFakeTimers();
+      try {
+        appState.totalCount = 3;
+        const headerPath = document.getElementById('inspector-header-path');
+        const content = document.getElementById('inspector-content');
+        headerPath.innerHTML = '';
+
+        // 直前に単一選択してインスペクターのデバウンスタイマーを保留状態にする
+        await selectImage(0);
+        window.veloceAPI.getFileByIndex.mockClear();
+
+        // デバウンス発火前に Ctrl+A で全選択
+        const event = new window.KeyboardEvent('keydown', { key: 'a', ctrlKey: true, cancelable: true });
+        Object.defineProperty(event, 'target', { value: document.body });
+        await globalKeydownHandler(event);
+
+        // 保留していた単一選択デバウンス時間を進めても単一メタデータ取得は走らないこと
+        await vi.advanceTimersByTimeAsync(100);
+
+        expect(appState.selection.size).toBe(3);
+        expect(appState.selectionAnchorIndex).toBe(0);
+        expect(appState.selectedIndex).toBe(2);
+        expect(window.veloceAPI.getFileByIndex).not.toHaveBeenCalled();
+        expect(headerPath.innerHTML).toBe('<bdi dir="ltr">3 / 3 件選択中 (100.0%)</bdi>');
+        expect(content.textContent).toContain('複数選択概要');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('should render single item inspector instead of multiple selection summary on Ctrl+A when folder has only 1 item', async () => {
+      vi.useFakeTimers();
+      try {
+        appState.totalCount = 1;
+        const headerPath = document.getElementById('inspector-header-path');
+        headerPath.innerHTML = '';
+        window.veloceAPI.getFileByIndex.mockClear();
+        window.veloceAPI.parseMetadata.mockClear();
+
+        const event = new window.KeyboardEvent('keydown', { key: 'a', ctrlKey: true, cancelable: true });
+        Object.defineProperty(event, 'target', { value: document.body });
+        await globalKeydownHandler(event);
+
+        expect(appState.selection.size).toBe(1);
+        expect(appState.selectionAnchorIndex).toBe(0);
+        expect(appState.selectedIndex).toBe(0);
+        expect(headerPath.textContent).not.toContain('件選択中');
+
+        // デバウンス後に単一ファイルのメタデータ取得が実行されること
+        await vi.advanceTimersByTimeAsync(100);
+
+        expect(window.veloceAPI.getFileByIndex).toHaveBeenCalledTimes(1);
+        expect(window.veloceAPI.getFileByIndex).toHaveBeenCalledWith(0);
+        expect(window.veloceAPI.parseMetadata).toHaveBeenCalledWith('/path/to/0.jpg');
+        expect(headerPath.textContent).not.toContain('件選択中');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it('should call arrangeViewers on L', async () => {
       const event = new window.KeyboardEvent('keydown', { key: 'l', cancelable: true });
       await globalKeydownHandler(event);

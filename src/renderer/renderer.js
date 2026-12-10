@@ -681,6 +681,17 @@ export async function selectImage(index, event = null) {
     }
   }
 
+  syncInspectorForCurrentSelection(index);
+}
+
+/**
+ * 現在の選択状態（複数選択または単一選択）に応じて右ペインのインスペクター表示を更新します。
+ * 保留中のデバウンスタイマーを取り消した上で、複数選択時は複数選択概要を描画し、
+ * 単一選択時はデバウンス後に該当ファイルのメタデータを取得して描画します。
+ *
+ * @param {number} targetIndex - 単一選択時にメタデータを取得する対象インデックス
+ */
+function syncInspectorForCurrentSelection(targetIndex) {
   // インスペクターの更新 (短時間の連続移動を30〜50msでデバウンスし、不要なIPCを間引く)
   if (_inspectorDebounceTimer) {
     clearTimeout(_inspectorDebounceTimer);
@@ -690,7 +701,6 @@ export async function selectImage(index, event = null) {
   if (appState.selection.size > 1) {
     renderMultipleSelectionSummary();
   } else {
-    const targetIndex = index;
     _inspectorDebounceTimer = setTimeout(async () => {
       _inspectorDebounceTimer = null;
       if (appState.selectedIndex !== targetIndex || appState.selection.size !== 1) {
@@ -2173,6 +2183,7 @@ export const globalKeydownHandler = async (e) => {
     appState.selectedIndex = appState.totalCount - 1;
 
     uiManager.updateSelectionUI();
+    syncInspectorForCurrentSelection(appState.selectedIndex);
     return;
   }
 
