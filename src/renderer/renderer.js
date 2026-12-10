@@ -579,6 +579,14 @@ function updateSortSelectDropdown() {
   }
 }
 
+/**
+ * 指定インデックスのアイテムを選択し、選択集合・カーソル位置・選択アンカーおよびスクロール位置を更新します。
+ * Shift選択時はアンカーを固定したままカーソルのみを移動し、無効アンカー時は現在のカーソル位置へフォールバックします。
+ *
+ * @param {number} index - 選択対象アイテムのインデックス
+ * @param {{ctrlKey?: boolean, shiftKey?: boolean}|null} [event=null] - 修飾キー状態を持つイベントオブジェクト
+ * @returns {Promise<void>}
+ */
 export async function selectImage(index, event = null) {
   window.getSelection().removeAllRanges();
   if (document.activeElement && (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'TEXTAREA')) {
@@ -588,27 +596,47 @@ export async function selectImage(index, event = null) {
     // Ctrlキーで個別に選択/解除
     if (appState.selection.has(index)) {
       appState.selection.delete(index);
-      if (appState.selectedIndex === index) {
-        appState.selectedIndex = appState.selection.size > 0 ? Array.from(appState.selection).pop() : -1;
+      if (appState.selectedIndex === index || appState.selectionAnchorIndex === index) {
+        const fallbackIndex = appState.selection.size > 0 ? Array.from(appState.selection).pop() : -1;
+        if (appState.selectedIndex === index) {
+          appState.selectedIndex = fallbackIndex;
+        }
+        if (appState.selectionAnchorIndex === index) {
+          appState.selectionAnchorIndex = fallbackIndex;
+        }
       }
     } else {
       appState.selection.add(index);
       appState.selectedIndex = index;
+      appState.selectionAnchorIndex = index;
     }
-  } else if (event && event.shiftKey && appState.selectedIndex !== -1) {
-    // Shiftキーで範囲選択
-    const start = Math.min(appState.selectedIndex, index);
-    const end = Math.max(appState.selectedIndex, index);
-    appState.selection.clear();
-    for (let i = start; i <= end; i++) {
-      appState.selection.add(i);
+  } else if (event && event.shiftKey) {
+    // Shiftキーでアンカー起点の範囲選択（アンカー無効時は現在の選択位置を新たな起点とする）
+    let anchor = appState.selectionAnchorIndex;
+    if (anchor === -1 || !appState.selection.has(anchor)) {
+      anchor = appState.selectedIndex;
+      appState.selectionAnchorIndex = anchor;
     }
-    appState.selectedIndex = index;
+    if (anchor === -1) {
+      appState.selection.clear();
+      appState.selection.add(index);
+      appState.selectedIndex = index;
+      appState.selectionAnchorIndex = index;
+    } else {
+      const start = Math.min(anchor, index);
+      const end = Math.max(anchor, index);
+      appState.selection.clear();
+      for (let i = start; i <= end; i++) {
+        appState.selection.add(i);
+      }
+      appState.selectedIndex = index;
+    }
   } else {
     // 通常のクリック（単一選択）
     appState.selection.clear();
     appState.selection.add(index);
     appState.selectedIndex = index;
+    appState.selectionAnchorIndex = index;
   }
 
   if (appState.selectedIndex === -1) {
@@ -2127,6 +2155,7 @@ export const globalKeydownHandler = async (e) => {
     for (let i = 0; i < appState.totalCount; i++) {
       appState.selection.add(i);
     }
+    appState.selectionAnchorIndex = 0;
     appState.selectedIndex = appState.totalCount - 1;
 
     uiManager.updateSelectionUI();

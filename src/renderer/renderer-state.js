@@ -252,8 +252,10 @@ class AppState {
     this.sortConfig = { key: 'name', asc: true };
     /** @type {string} 検索クエリ文字列 */
     this.searchQuery = '';
-    /** @type {number} 現在アクティブな選択アイテムのインデックス */
+    /** @type {number} 現在アクティブな選択アイテム（カーソル位置）のインデックス */
     this.selectedIndex = -1;
+    /** @type {number} Shift範囲選択の起点となるアンカーインデックス */
+    this.selectionAnchorIndex = -1;
     /** @type {'grid' | 'table'} 現在アクティブな中央ペイン ('grid' | 'table') */
     this.activeCenterPane = 'grid';
     /** @type {Set<number>} 複数選択されているアイテムのインデックス集合 */

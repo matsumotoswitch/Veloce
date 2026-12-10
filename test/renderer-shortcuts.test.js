@@ -56,7 +56,9 @@ describe('Renderer Global Shortcuts & Focus Management', () => {
     // reset appState
     appState.totalCount = 2;
     appState.selectedIndex = -1;
+    appState.selectionAnchorIndex = -1;
     appState.selection = new Set();
+    appState.activeCenterPane = 'grid';
     appState.ratings = {};
 
     // Mock API (merge with setup.js mocks)
@@ -487,6 +489,190 @@ describe('Renderer Global Shortcuts & Focus Management', () => {
 
       // Should move by columns (>= 2)
       expect(appState.selectedIndex).toBeGreaterThan(1);
+    });
+  });
+
+  describe('Shift Range Selection & Anchor Management', () => {
+    it('should expand selection from anchor on repeated Shift+ArrowRight and shrink on Shift+ArrowLeft', async () => {
+      appState.totalCount = 10;
+      appState.activeCenterPane = 'grid';
+
+      await selectImage(0);
+      expect(appState.selectionAnchorIndex).toBe(0);
+      expect(Array.from(appState.selection)).toEqual([0]);
+
+      // Shift+ArrowRight (1st): {0, 1}
+      await globalKeydownHandler(new window.KeyboardEvent('keydown', { key: 'ArrowRight', shiftKey: true, cancelable: true }));
+      expect(appState.selectedIndex).toBe(1);
+      expect(appState.selectionAnchorIndex).toBe(0);
+      expect(Array.from(appState.selection)).toEqual([0, 1]);
+
+      // Shift+ArrowRight (2nd): {0, 1, 2}
+      await globalKeydownHandler(new window.KeyboardEvent('keydown', { key: 'ArrowRight', shiftKey: true, cancelable: true }));
+      expect(appState.selectedIndex).toBe(2);
+      expect(appState.selectionAnchorIndex).toBe(0);
+      expect(Array.from(appState.selection)).toEqual([0, 1, 2]);
+
+      // Shift+ArrowLeft: shrinks back to {0, 1}
+      await globalKeydownHandler(new window.KeyboardEvent('keydown', { key: 'ArrowLeft', shiftKey: true, cancelable: true }));
+      expect(appState.selectedIndex).toBe(1);
+      expect(appState.selectionAnchorIndex).toBe(0);
+      expect(Array.from(appState.selection)).toEqual([0, 1]);
+    });
+
+    it('should allow crossing past the anchor when reversing direction with Shift+ArrowLeft', async () => {
+      appState.totalCount = 10;
+      appState.activeCenterPane = 'grid';
+
+      await selectImage(2);
+      await globalKeydownHandler(new window.KeyboardEvent('keydown', { key: 'ArrowRight', shiftKey: true, cancelable: true }));
+      expect(Array.from(appState.selection)).toEqual([2, 3]);
+
+      await globalKeydownHandler(new window.KeyboardEvent('keydown', { key: 'ArrowLeft', shiftKey: true, cancelable: true }));
+      expect(Array.from(appState.selection)).toEqual([2]);
+
+      await globalKeydownHandler(new window.KeyboardEvent('keydown', { key: 'ArrowLeft', shiftKey: true, cancelable: true }));
+      expect(appState.selectedIndex).toBe(1);
+      expect(appState.selectionAnchorIndex).toBe(2);
+      expect(Array.from(appState.selection)).toEqual([1, 2]);
+    });
+
+    it('should expand selection from anchor on repeated Shift+ArrowDown in grid view', async () => {
+      appState.totalCount = 20;
+      appState.activeCenterPane = 'grid';
+      // 650px width, padding 8*2=16, available 634, itemSize 120, gap 8 => floor((634+8)/(120+8)) = 5 columns
+      Object.defineProperty(uiManager.elements.thumbnailGrid, 'clientWidth', { value: 650, configurable: true });
+      uiManager.elements.thumbnailSizeSlider.value = '120';
+
+      await selectImage(1);
+
+      // 1st Shift+ArrowDown: 1 -> 6, range {1..6}
+      await globalKeydownHandler(new window.KeyboardEvent('keydown', { key: 'ArrowDown', shiftKey: true, cancelable: true }));
+      expect(appState.selectedIndex).toBe(6);
+      expect(appState.selectionAnchorIndex).toBe(1);
+      expect(Array.from(appState.selection)).toEqual([1, 2, 3, 4, 5, 6]);
+
+      // 2nd Shift+ArrowDown: 6 -> 11, range {1..11}
+      await globalKeydownHandler(new window.KeyboardEvent('keydown', { key: 'ArrowDown', shiftKey: true, cancelable: true }));
+      expect(appState.selectedIndex).toBe(11);
+      expect(appState.selectionAnchorIndex).toBe(1);
+      expect(Array.from(appState.selection)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    });
+
+    it('should expand selection from anchor on repeated Shift+ArrowDown in table view', async () => {
+      appState.totalCount = 10;
+      appState.activeCenterPane = 'table';
+
+      await selectImage(2);
+
+      // 1st Shift+ArrowDown: 2 -> 3
+      await globalKeydownHandler(new window.KeyboardEvent('keydown', { key: 'ArrowDown', shiftKey: true, cancelable: true }));
+      expect(appState.selectedIndex).toBe(3);
+      expect(appState.selectionAnchorIndex).toBe(2);
+      expect(Array.from(appState.selection)).toEqual([2, 3]);
+
+      // 2nd Shift+ArrowDown: 3 -> 4
+      await globalKeydownHandler(new window.KeyboardEvent('keydown', { key: 'ArrowDown', shiftKey: true, cancelable: true }));
+      expect(appState.selectedIndex).toBe(4);
+      expect(appState.selectionAnchorIndex).toBe(2);
+      expect(Array.from(appState.selection)).toEqual([2, 3, 4]);
+    });
+
+    it('should use the single-clicked item as anchor for subsequent Shift+click operations', async () => {
+      appState.totalCount = 10;
+
+      // Normal click on index 2
+      await selectImage(2);
+      expect(appState.selectionAnchorIndex).toBe(2);
+
+      // Shift+click on index 5 => {2, 3, 4, 5}, anchor stays 2
+      await selectImage(5, { shiftKey: true });
+      expect(appState.selectedIndex).toBe(5);
+      expect(appState.selectionAnchorIndex).toBe(2);
+      expect(Array.from(appState.selection)).toEqual([2, 3, 4, 5]);
+
+      // Subsequent Shift+click on index 0 => {0, 1, 2}, anchor still stays 2
+      await selectImage(0, { shiftKey: true });
+      expect(appState.selectedIndex).toBe(0);
+      expect(appState.selectionAnchorIndex).toBe(2);
+      expect(Array.from(appState.selection)).toEqual([0, 1, 2]);
+    });
+
+    it('should fall back to single selection on Shift+ArrowRight when no item is selected even if stale anchor remains', async () => {
+      appState.totalCount = 10;
+      appState.activeCenterPane = 'grid';
+      // Simulate folder change clearing selection and selectedIndex while leaving stale anchor
+      appState.selection.clear();
+      appState.selectedIndex = -1;
+      appState.selectionAnchorIndex = 4;
+
+      await globalKeydownHandler(new window.KeyboardEvent('keydown', { key: 'ArrowRight', shiftKey: true, cancelable: true }));
+      expect(appState.selectedIndex).toBe(0);
+      expect(appState.selectionAnchorIndex).toBe(0);
+      expect(Array.from(appState.selection)).toEqual([0]);
+    });
+
+    it('should adopt selectedIndex as new anchor when stale anchor is no longer in current selection', async () => {
+      appState.totalCount = 10;
+      appState.activeCenterPane = 'grid';
+      // Simulate rename follow-up or drag-start rebuilding single selection at index 3 while stale anchor is 0
+      appState.selection.clear();
+      appState.selection.add(3);
+      appState.selectedIndex = 3;
+      appState.selectionAnchorIndex = 0;
+
+      await globalKeydownHandler(new window.KeyboardEvent('keydown', { key: 'ArrowRight', shiftKey: true, cancelable: true }));
+      expect(appState.selectedIndex).toBe(4);
+      expect(appState.selectionAnchorIndex).toBe(3);
+      expect(Array.from(appState.selection)).toEqual([3, 4]);
+    });
+
+    it('should update selectionAnchorIndex properly on Ctrl+click add and remove', async () => {
+      appState.totalCount = 10;
+
+      // Single select 1 (anchor=1)
+      await selectImage(1);
+      // Ctrl+click 4 to add (anchor=4)
+      await selectImage(4, { ctrlKey: true });
+      expect(appState.selectionAnchorIndex).toBe(4);
+      expect(Array.from(appState.selection)).toEqual([1, 4]);
+
+      // Ctrl+click 1 (non-anchor) to remove => anchor stays 4
+      await selectImage(1, { ctrlKey: true });
+      expect(appState.selectionAnchorIndex).toBe(4);
+      expect(Array.from(appState.selection)).toEqual([4]);
+
+      // Ctrl+click 6 to add (anchor=6), then Ctrl+click 6 (anchor) to remove => anchor falls back to remaining tail (4)
+      await selectImage(6, { ctrlKey: true });
+      expect(appState.selectionAnchorIndex).toBe(6);
+      await selectImage(6, { ctrlKey: true });
+      expect(appState.selectionAnchorIndex).toBe(4);
+      expect(appState.selectedIndex).toBe(4);
+      expect(Array.from(appState.selection)).toEqual([4]);
+
+      // Ctrl+click last remaining item 4 => anchor becomes -1
+      await selectImage(4, { ctrlKey: true });
+      expect(appState.selectionAnchorIndex).toBe(-1);
+      expect(appState.selectedIndex).toBe(-1);
+      expect(appState.selection.size).toBe(0);
+    });
+
+    it('should set selectionAnchorIndex to 0 on Ctrl+A so subsequent Shift+ArrowLeft shrinks from end', async () => {
+      appState.totalCount = 4;
+      appState.activeCenterPane = 'grid';
+
+      const selectAllEvent = new window.KeyboardEvent('keydown', { key: 'a', ctrlKey: true, cancelable: true });
+      Object.defineProperty(selectAllEvent, 'target', { value: document.body });
+      await globalKeydownHandler(selectAllEvent);
+
+      expect(appState.selectionAnchorIndex).toBe(0);
+      expect(appState.selectedIndex).toBe(3);
+      expect(Array.from(appState.selection)).toEqual([0, 1, 2, 3]);
+
+      await globalKeydownHandler(new window.KeyboardEvent('keydown', { key: 'ArrowLeft', shiftKey: true, cancelable: true }));
+      expect(appState.selectionAnchorIndex).toBe(0);
+      expect(appState.selectedIndex).toBe(2);
+      expect(Array.from(appState.selection)).toEqual([0, 1, 2]);
     });
   });
 
