@@ -13,6 +13,7 @@
  * - --sunken-bg*     : 周囲より一段沈んだ領域の背景
  * - --backdrop-bg*   : モーダル背面の減光レイヤー
  * - --text-on-overlay: 画像上の暗色HUD・バッジに載せる文字色 (両テーマで白)
+ * - --overlay-gold   : 画像上の暗色オーバーレイ・バッジに載せるレーティングスター色 (両テーマで明るい金色)
  * ============================================================================ */
 
 :root {
@@ -123,6 +124,10 @@
   --input-focus-bg: var(--bg-darker);
   --viewer-prompt-bg: rgba(0, 0, 0, 0.55);
   --text-on-overlay: #ffffff;
+  /* 画像上オーバーレイ（ビューア・サムネイルバッジ等）に載せるレーティングスター色（両テーマ共通で明るい金色を維持） */
+  --overlay-gold: #e6c762;
+  --overlay-gold-glow: #e6c762cc;
+  --overlay-gold-glow-soft: #e6c76299;
 
   /* Standalone Viewer Overlay & Controls Tokens */
   --viewer-header-gradient: linear-gradient(to bottom, rgba(0, 0, 0, 0.65) 0%, rgba(0, 0, 0, 0.35) 60%, rgba(0, 0, 0, 0) 100%);
@@ -131,6 +136,9 @@
   --viewer-icon-shadow: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.7));
   --viewer-controls-bg: rgba(0, 0, 0, 0.4);
   --viewer-controls-color: var(--text-light);
+  --viewer-rating-star-color: var(--overlay-gold);
+  --viewer-rating-star-stroke: none;
+  --viewer-rating-star-shadow: var(--viewer-icon-shadow);
 }
 
 /* ----------------------------------------------------------------------------
@@ -203,6 +211,9 @@
   --viewer-icon-shadow: drop-shadow(0 1px 1px rgba(255, 255, 255, 0.8));
   --viewer-controls-bg: rgba(233, 233, 237, 0.75);
   --viewer-controls-color: var(--text-color);
+  /* 明るい金色スターをライト用グラデーション上で明瞭に保つ外側の細い縁取りと薄い影 */
+  --viewer-rating-star-stroke: rgba(154, 109, 14, 0.75);
+  --viewer-rating-star-shadow: drop-shadow(0 1px 1px rgba(120, 82, 8, 0.22));
 }
 
 

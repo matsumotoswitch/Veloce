@@ -31,7 +31,7 @@ describe('Design Token and Color Consistency (AGENTS.md Sec 2)', () => {
   });
 
   it('should use var(--glow-gold) for thumbnail rating badge instead of #ffd700', () => {
-    expect(cssContent).toMatch(/\.rating-badge svg\s*\{[^}]*fill:\s*var\(--glow-gold\);/);
+    expect(cssContent).toMatch(/\.rating-badge svg\s*\{[^}]*fill:\s*var\(--overlay-gold\);/);
     expect(cssContent).not.toMatch(/\.rating-badge svg\s*\{[^}]*fill:\s*#ffd700;/);
   });
 

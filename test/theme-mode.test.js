@@ -513,6 +513,71 @@ describe('Theme Architecture (Dual Theme: Dark & Light Mode Architecture)', () =
       expect(viewerContent).toContain('var(--viewer-controls-color)');
       expect(viewerContent).not.toContain(':root[data-theme="light"]');
     });
+
+    it('should preserve light translucent viewer header gradient with bright gold star and subtle contour while keeping dark viewer header and dark-pill thumbnail badges intact', () => {
+      const dialogsCssPath = path.resolve(__dirname, '../src/renderer/css/dialogs.css');
+      const dialogsContent = fs.readFileSync(dialogsCssPath, 'utf-8');
+      const componentsCssPath = path.resolve(__dirname, '../src/renderer/css/components.css');
+      const componentsContent = fs.readFileSync(componentsCssPath, 'utf-8');
+
+      const darkRootMatch = variablesContent.match(/:root\s*\{([^}]+)\}/);
+      const lightThemeMatch = variablesContent.match(/:root\[data-theme="light"\]\s*\{([^}]+)\}/);
+      expect(darkRootMatch).not.toBeNull();
+      expect(lightThemeMatch).not.toBeNull();
+      const darkRules = darkRootMatch[1];
+      const lightRules = lightThemeMatch[1];
+
+      // 1. ライトモードのビューア上部ヘッダーが元の半透明グラデーション（不透明白帯ではない）＋暗色文字・白系シャドウを維持すること
+      expect(lightRules).toContain('--viewer-header-gradient: linear-gradient(to bottom, rgba(213, 214, 219, 0.88) 0%, rgba(213, 214, 219, 0.45) 60%, rgba(213, 214, 219, 0) 100%);');
+      expect(lightRules).toContain('--viewer-title-shadow: 0 1px 2px rgba(255, 255, 255, 0.95), 0 0 6px rgba(255, 255, 255, 0.8);');
+      expect(lightRules).toContain('--viewer-info-shadow: 0 1px 2px rgba(255, 255, 255, 0.95);');
+      expect(lightRules).toContain('--viewer-icon-shadow: drop-shadow(0 1px 1px rgba(255, 255, 255, 0.8));');
+      expect(lightRules).toContain('--viewer-controls-bg: rgba(233, 233, 237, 0.75);');
+      expect(lightRules).toContain('--viewer-controls-color: var(--text-color);');
+      expect(lightRules).not.toContain('--viewer-header-bg:');
+
+      // 2. ビューアのレーティングスターは両テーマ共通で明るい金色 (#e6c762) を維持し、ライトモードでは細い輪郭と薄い影で補助すること
+      expect(darkRules).toContain('--overlay-gold: #e6c762;');
+      expect(darkRules).toContain('--overlay-gold-glow: #e6c762cc;');
+      expect(darkRules).toContain('--overlay-gold-glow-soft: #e6c76299;');
+      expect(darkRules).toContain('--viewer-rating-star-color: var(--overlay-gold);');
+      expect(darkRules).toContain('--viewer-rating-star-stroke: none;');
+      expect(darkRules).toContain('--viewer-rating-star-shadow: var(--viewer-icon-shadow);');
+      expect(lightRules).not.toContain('--overlay-gold:');
+      expect(lightRules).not.toContain('--viewer-rating-star-color:');
+      expect(lightRules).toContain('--viewer-rating-star-stroke: rgba(154, 109, 14, 0.75);');
+      expect(lightRules).toContain('--viewer-rating-star-shadow: drop-shadow(0 1px 1px rgba(120, 82, 8, 0.22));');
+
+      // 3. ダークモードのビューアヘッダー定義が従来通り維持されていること
+      expect(darkRules).toContain('--viewer-header-gradient: linear-gradient(to bottom, rgba(0, 0, 0, 0.65) 0%, rgba(0, 0, 0, 0.35) 60%, rgba(0, 0, 0, 0) 100%);');
+      expect(darkRules).toContain('--viewer-title-shadow: 0 1px 3px rgba(0, 0, 0, 0.95), 0 2px 6px rgba(0, 0, 0, 0.75);');
+      expect(darkRules).toContain('--viewer-info-shadow: 0 1px 3px rgba(0, 0, 0, 0.9), 0 2px 6px rgba(0, 0, 0, 0.75);');
+      expect(darkRules).toContain('--viewer-icon-shadow: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.7));');
+      expect(darkRules).toContain('--viewer-controls-bg: rgba(0, 0, 0, 0.4);');
+      expect(darkRules).toContain('--viewer-controls-color: var(--text-light);');
+
+      // 4. viewer.css のレーティングスターが明るい金色塗りを保ったまま外側細輪郭 (paint-order: stroke fill) と補助影を適用すること
+      const viewerStarMatch = viewerContent.match(/\.viewer-rating-display\s+\.rating-star-icon\s*\{([^}]+)\}/);
+      expect(viewerStarMatch).not.toBeNull();
+      expect(viewerStarMatch[1]).toMatch(/fill:\s*var\(--viewer-rating-star-color\);/);
+      expect(viewerStarMatch[1]).toMatch(/stroke:\s*var\(--viewer-rating-star-stroke\);/);
+      expect(viewerStarMatch[1]).toMatch(/paint-order:\s*stroke\s+fill;/);
+      expect(viewerStarMatch[1]).toMatch(/filter:\s*var\(--viewer-rating-star-shadow\);/);
+      expect(viewerStarMatch[1]).not.toContain('rgba(0, 0, 0');
+
+      // 5. サムネイル上のオーバーレイバッジ（rating-badge / media-badge / thumbnail-label）は両テーマ共通で暗いピル＋明るい金色スターを維持すること
+      expect(dialogsContent).not.toContain('.viewer-rating-display .rating-star-icon');
+      expect(dialogsContent).toMatch(/\.rating-badge\s*\{[^}]*background-color:\s*rgba\(0,\s*0,\s*0,\s*0\.45\);[^}]*color:\s*var\(--text-on-overlay\);/);
+      expect(dialogsContent).toMatch(/\.rating-badge\s+svg\s*\{[^}]*fill:\s*var\(--overlay-gold\);/);
+      expect(dialogsContent).toMatch(/@keyframes\s+rating-pop[\s\S]*?var\(--overlay-gold-glow\)/);
+      expect(dialogsContent).toMatch(/@keyframes\s+rating-hide[\s\S]*?var\(--overlay-gold-glow-soft\)/);
+      expect(dialogsContent).toMatch(/\.media-badge\s*\{[^}]*background-color:\s*rgba\(0,\s*0,\s*0,\s*0\.45\);[^}]*color:\s*var\(--text-on-overlay\);/);
+      expect(componentsContent).toMatch(/\.thumbnail-label\s*\{[^}]*background-color:\s*rgba\(0,\s*0,\s*0,\s*0\.45\);[^}]*color:\s*var\(--text-on-overlay\);/);
+
+      // 6. 画像外のライトテーマ（一覧表の .rating-star-icon や --glow-gold 等）は維持されること
+      expect(lightRules).toContain('--glow-gold: #b8860b;');
+      expect(dialogsContent).toMatch(/(?:^|\n)\.rating-star-icon\s*\{[^}]*fill:\s*var\(--glow-gold\);/);
+    });
   });
 
   describe('Viewer Theme Follow Synchronization (Tauri Event & Focus Fallback)', () => {

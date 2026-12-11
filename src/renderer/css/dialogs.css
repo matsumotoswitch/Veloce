@@ -1335,8 +1335,8 @@ kbd {
 }
 
 .rating-badge svg {
-  fill: var(--glow-gold);
-  /* Gold/Yellow star */
+  fill: var(--overlay-gold);
+  /* Gold/Yellow star (両テーマ共通で暗いピル背景上に映える明るい金色を維持) */
   width: 12px;
   height: 12px;
 }
@@ -1378,11 +1378,6 @@ kbd {
   vertical-align: text-bottom;
 }
 
-.viewer-rating-display .rating-star-icon {
-  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.8));
-  margin-right: 2px;
-}
-
 .file-table-row .rating-star-icon {
   margin-right: 2px;
 }
@@ -1393,7 +1388,7 @@ kbd {
   }
   50% {
     transform: scale(1.3);
-    filter: drop-shadow(0 0 6px rgba(var(--glow-gold-rgb), 0.8));
+    filter: drop-shadow(0 0 6px var(--overlay-gold-glow));
   }
   100% {
     transform: scale(1);
@@ -1409,7 +1404,7 @@ kbd {
   30% {
     transform: scale(1.25);
     opacity: 1;
-    filter: drop-shadow(0 0 6px rgba(var(--glow-gold-rgb), 0.6));
+    filter: drop-shadow(0 0 6px var(--overlay-gold-glow-soft));
   }
   100% {
     transform: scale(0);

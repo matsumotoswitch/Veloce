@@ -732,6 +732,8 @@ pub(crate) struct GeneratedThumbnail {
 /// JPEG 画像の場合は SIMD 最適化された zune-jpeg による生 RGB 高速展開ルートを優先し、
 /// 中間オブジェクトの複製・アロケーションを排除して fast_image_resize へ直結する。
 /// 失敗時またはその他の形式（PNG/WebP/BMP/GIF）は 64KB バッファリングを備えた open_image_buffered へ安全にフォールバックする。
+/// 本ラッパーはハッシュ算出オプションを省略する単体テスト向けに保持している。
+#[cfg(test)]
 pub(crate) fn generate_image_thumbnail_sync(path_str: &str) -> Option<Vec<u8>> {
     generate_image_thumbnail_with_hash_sync(path_str, None).map(|g| g.bytes)
 }
@@ -1318,6 +1320,8 @@ pub(crate) fn thumbnail_cache_exists(
 
 /// サムネイルを同期生成し、生成したバイト列と算出済みハッシュを複製せずに `PendingThumbnailWrite` へムーブして返す。
 /// 生成失敗時または空バイト時は `None` を返す。
+/// 本ラッパーはサイズガードを省略する単体テスト向けに保持している。
+#[cfg(test)]
 fn generate_pending_thumbnail_no_clone(
     file_path: &str,
     mtime: u64,
@@ -3512,6 +3516,31 @@ mod tests {
             .unwrap();
         assert_eq!(stored_hash, None, "全量読み込みを行わない経路では無理にハッシュ計算しないこと");
         assert_eq!(stored_ver, 0);
+    }
+
+    #[test]
+    fn test_cfg_test_thumbnail_wrappers_delegate_to_hash_variants() {
+        use image::{Rgb, RgbImage};
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let png_path = temp_dir.path().join("wrapper_parity.png");
+        let img = RgbImage::from_fn(24, 24, |x, y| Rgb([(x * 8) as u8, (y * 8) as u8, 128]));
+        img.save(&png_path).unwrap();
+        let p_str = png_path.to_string_lossy().to_string();
+
+        let direct = generate_image_thumbnail_with_hash_sync(&p_str, None).unwrap();
+        let wrapped = generate_image_thumbnail_sync(&p_str).unwrap();
+        assert_eq!(wrapped, direct.bytes);
+
+        let direct_pending =
+            generate_pending_thumbnail_no_clone_with_hash_guard(&p_str, 12345, Some("k1"), None)
+                .unwrap();
+        let wrapped_pending =
+            generate_pending_thumbnail_no_clone(&p_str, 12345, Some("k1")).unwrap();
+        assert_eq!(wrapped_pending.hash_key, direct_pending.hash_key);
+        assert_eq!(wrapped_pending.bytes, direct_pending.bytes);
+        assert_eq!(wrapped_pending.content_hash, direct_pending.content_hash);
+        assert_eq!(wrapped_pending.file_size, direct_pending.file_size);
     }
 
 }

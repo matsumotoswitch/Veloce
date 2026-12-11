@@ -218,6 +218,16 @@ html.viewer-html,
   box-sizing: border-box;
 }
 
+.viewer-rating-display .rating-star-icon {
+  fill: var(--viewer-rating-star-color);
+  stroke: var(--viewer-rating-star-stroke);
+  stroke-width: 2;
+  stroke-linejoin: round;
+  paint-order: stroke fill;
+  filter: var(--viewer-rating-star-shadow);
+  margin-right: 2px;
+}
+
 .window-ctrl-btn {
   width: 48px;
   height: 40px;
