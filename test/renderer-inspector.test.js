@@ -672,6 +672,127 @@ describe('renderer-inspector.js', () => {
 
       delete window.veloceAPI;
     });
+
+    it('should restore prompt copy button after renderMultipleSelectionSummary reuses pooled sections', async () => {
+      resetInspectorDelegationForTest();
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      const origClipboardDesc = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+      Object.defineProperty(navigator, 'clipboard', {
+        value: { writeText },
+        configurable: true
+      });
+
+      const container = document.getElementById('inspector-content');
+      const findVisibleSection = (title) => Array.from(container.querySelectorAll('.inspector-section-block'))
+        .filter(sec => sec.style.display !== 'none')
+        .find(sec => sec.querySelector('.inspector-title-wrapper > span')?.textContent === title);
+
+      try {
+        // 1. 単一メタデータを描画して DOM Pool にコピーボタン付きセクションを生成
+        window.veloceAPI = {
+          parseMetadata: vi.fn().mockResolvedValue({
+            source: 'NovelAI',
+            prompt: 'masterpiece, 1girl, blue eyes',
+            negativePrompt: 'lowres, bad anatomy',
+            width: 512,
+            height: 768
+          })
+        };
+        await renderMetadata({ path: 'C:\\test\\first.png', width: 512, height: 768 });
+
+        const initialPromptSec = findVisibleSection('プロンプト');
+        expect(initialPromptSec).toBeDefined();
+        expect(initialPromptSec.querySelector('.inspector-copy-wrapper .diff-copy-btn')).not.toBeNull();
+
+        // 2. 複数選択概要を経由（DOM Pool 先頭2セクションの copyWrapper がクリアされる）
+        appState.selection = new Set([0, 1, 2]);
+        appState.totalCount = 10;
+        await renderMultipleSelectionSummary();
+        expect(findVisibleSection('複数選択概要')).toBeDefined();
+        expect(findVisibleSection('ショートカット操作')).toBeDefined();
+
+        // 3. 単一メタデータへ戻した際、プロンプト欄のコピーボタンが再生成され全文コピーできること
+        window.veloceAPI.parseMetadata = vi.fn().mockResolvedValue({
+          source: 'NovelAI',
+          prompt: 'solo, smile, outdoors',
+          negativePrompt: 'worst quality',
+          width: 512,
+          height: 768
+        });
+        await renderMetadata({ path: 'C:\\test\\second.png', width: 512, height: 768 });
+
+        const restoredPromptSec = findVisibleSection('プロンプト');
+        expect(restoredPromptSec).toBeDefined();
+        const promptCopyWrapper = restoredPromptSec.querySelector('.inspector-copy-wrapper');
+        expect(promptCopyWrapper.style.display).toBe('flex');
+        const promptCopyBtn = promptCopyWrapper.querySelector('.diff-copy-btn');
+        expect(promptCopyBtn).not.toBeNull();
+        expect(promptCopyBtn.getAttribute('data-copy-text')).toBe('solo, smile, outdoors');
+
+        const restoredUcSec = findVisibleSection('除外したい要素');
+        expect(restoredUcSec).toBeDefined();
+        const ucCopyBtn = restoredUcSec.querySelector('.inspector-copy-wrapper .diff-copy-btn');
+        expect(ucCopyBtn).not.toBeNull();
+        expect(ucCopyBtn.getAttribute('data-copy-text')).toBe('worst quality');
+
+        // ボタンクリックでプロンプト全文がクリップボードへ書き込まれること
+        promptCopyBtn.click();
+        await vi.waitFor(() => {
+          expect(writeText).toHaveBeenCalledWith('solo, smile, outdoors');
+        });
+      } finally {
+        if (origClipboardDesc) {
+          Object.defineProperty(navigator, 'clipboard', origClipboardDesc);
+        } else {
+          delete navigator.clipboard;
+        }
+        delete window.veloceAPI;
+      }
+    });
+
+    it('should restore prompt copy button after unsupported metadata format reuses pooled section', async () => {
+      const container = document.getElementById('inspector-content');
+      const findVisibleSection = (title) => Array.from(container.querySelectorAll('.inspector-section-block'))
+        .filter(sec => sec.style.display !== 'none')
+        .find(sec => sec.querySelector('.inspector-title-wrapper > span')?.textContent === title);
+
+      try {
+        window.veloceAPI = {
+          parseMetadata: vi.fn().mockResolvedValue({
+            prompt: '1girl, standing',
+            width: 512,
+            height: 768
+          })
+        };
+        await renderMetadata({ path: 'C:\\test\\normal1.png', width: 512, height: 768 });
+        expect(findVisibleSection('プロンプト')?.querySelector('.inspector-copy-wrapper .diff-copy-btn')).not.toBeNull();
+
+        // 未対応メタデータ形式セクションを経由
+        window.veloceAPI.parseMetadata = vi.fn().mockResolvedValue({
+          unrecognized_format_key: 'raw payload'
+        });
+        await renderMetadata({ path: 'C:\\test\\unknown.png', width: 0, height: 0 });
+        expect(findVisibleSection('未対応のメタデータ形式')).toBeDefined();
+
+        // 通常の単一メタデータへ戻した際、コピーボタンが復元されること
+        window.veloceAPI.parseMetadata = vi.fn().mockResolvedValue({
+          prompt: '1girl, sitting, hat',
+          width: 512,
+          height: 768
+        });
+        await renderMetadata({ path: 'C:\\test\\normal2.png', width: 512, height: 768 });
+
+        const restoredPromptSec = findVisibleSection('プロンプト');
+        expect(restoredPromptSec).toBeDefined();
+        const promptCopyWrapper = restoredPromptSec.querySelector('.inspector-copy-wrapper');
+        expect(promptCopyWrapper.style.display).toBe('flex');
+        const promptCopyBtn = promptCopyWrapper.querySelector('.diff-copy-btn');
+        expect(promptCopyBtn).not.toBeNull();
+        expect(promptCopyBtn.getAttribute('data-copy-text')).toBe('1girl, sitting, hat');
+      } finally {
+        delete window.veloceAPI;
+      }
+    });
   });
 
   describe('initInspectorDelegation & Header Path Context Menu', () => {

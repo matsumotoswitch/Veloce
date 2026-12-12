@@ -408,6 +408,7 @@ export async function renderMultipleSelectionSummary() {
   const sec1 = getInspectorSection();
   sec1.title.textContent = '複数選択概要';
   sec1.copyWrapper.replaceChildren();
+  sec1.copyBtn = null;
   sec1.subLabel.textContent = '';
   sec1.box.className = 'prompt-look param-box';
   sec1.box.style.cssText = '';
@@ -428,6 +429,7 @@ export async function renderMultipleSelectionSummary() {
   const sec2 = getInspectorSection();
   sec2.title.textContent = 'ショートカット操作';
   sec2.copyWrapper.replaceChildren();
+  sec2.copyBtn = null;
   sec2.subLabel.textContent = '';
   sec2.box.className = 'prompt-look';
   sec2.box.style.cssText = '';
@@ -1077,6 +1079,7 @@ export async function renderMetadata(file, options = {}) {
         const secEl = getInspectorSection();
         secEl.title.textContent = '未対応のメタデータ形式';
         secEl.copyWrapper.replaceChildren();
+        secEl.copyBtn = null;
         secEl.subLabel.textContent = '';
         secEl.box.className = 'prompt-look raw-box';
         secEl.box.style.cssText = '';
