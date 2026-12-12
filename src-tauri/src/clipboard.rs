@@ -25,12 +25,58 @@ use image::{DynamicImage, ExtendedColorType, ImageEncoder, RgbaImage};
 /// クリップボード用 PNG の `tEXt` チャンクへ埋め込む NovelAI メタデータ。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NaiClipboardMetadata {
-    /// `tEXt` キーワード `Comment` へ書き込む JSON バイト列（直接取得時は元バイト列をそのまま保持）。
-    pub(crate) comment_json: Vec<u8>,
+    /// `tEXt` キーワード `Title` へ書き込むタイトル（元画像にある場合のみ保持）。
+    pub(crate) title: Option<String>,
+    /// `tEXt` キーワード `Description` へ書き込むプロンプト文字列
+    /// （元画像の `Description` を優先保持し、未設定時は `Comment` JSON の `prompt` から補完）。
+    pub(crate) description: Option<String>,
     /// `tEXt` キーワード `Source` へ書き込むモデル名（取得できた場合のみ）。
     pub(crate) source: Option<String>,
-    /// V1/V2 等の旧形式で `Comment` JSON 内にプロンプトがなく `Description` のみ存在する場合の補助値。
-    pub(crate) description: Option<String>,
+    /// `tEXt` キーワード `Generation_time` へ書き込む生成時刻（元画像にある場合のみ保持）。
+    pub(crate) generation_time: Option<String>,
+    /// `tEXt` キーワード `Comment` へ書き込む JSON バイト列（直接取得時は元バイト列をそのまま保持）。
+    pub(crate) comment_json: Vec<u8>,
+}
+
+/// 元画像のコンテナ外側（PNG `tEXt` / EXIF 等）から得られた補助メタデータ群。
+#[derive(Debug, Default, Clone, Copy)]
+struct OuterNaiHints<'a> {
+    title: Option<&'a str>,
+    description: Option<&'a str>,
+    software: Option<&'a str>,
+    source: Option<&'a str>,
+    generation_time: Option<&'a str>,
+}
+
+/// PNG `tEXt` チャンクへ安全に格納できる非空文字列として元値をそのまま保持する（NUL のみ除去）。
+fn preserve_optional_text(raw: Option<&str>) -> Option<String> {
+    let cleaned = raw?.replace('\0', "");
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+/// クリップボード PNG の `Description` 値を解決する。
+/// 元画像側に `Description` がある場合はその値をそのまま優先保持し、
+/// 存在しない場合は `Comment` JSON 内の `prompt`（または `v4_prompt.caption.base_caption`）を補完する。
+fn resolve_description(
+    map: &serde_json::Map<String, serde_json::Value>,
+    outer_description: Option<&str>,
+) -> Option<String> {
+    if let Some(desc) = preserve_optional_text(outer_description) {
+        return Some(desc);
+    }
+    if let Some(prompt) = preserve_optional_text(map.get("prompt").and_then(|v| v.as_str())) {
+        return Some(prompt);
+    }
+    let v4_base = map
+        .get("v4_prompt")
+        .and_then(|v| v.get("caption"))
+        .and_then(|v| v.get("base_caption"))
+        .and_then(|v| v.as_str());
+    preserve_optional_text(v4_base)
 }
 
 /// 文字列に `"novelai"`（ASCII 大文字小文字非区別）が含まれるかを判定する。
@@ -185,9 +231,7 @@ fn slice_inner_generation_data_raw(raw_outer: &str) -> Option<&str> {
 fn try_extract_raw_nai_json(
     raw_bytes: &[u8],
     strip_exif_prefix: bool,
-    outer_software: Option<&str>,
-    outer_source: Option<&str>,
-    outer_description: Option<&str>,
+    hints: OuterNaiHints<'_>,
 ) -> Option<NaiClipboardMetadata> {
     if raw_bytes.is_empty() {
         return None;
@@ -213,7 +257,7 @@ fn try_extract_raw_nai_json(
             let raw_obj_str = &candidate[..end_offset];
 
             // パターン 1: WebP EXIF / Stealth の二重エンコードラッパー
-            // {"Description": "...", "Software": "NovelAI", "Source": "...", "Comment": "{\"prompt\": ...}"}
+            // {"Title": "...", "Description": "...", "Software": "NovelAI", "Source": "...", "Generation_time": "...", "Comment": "{\"prompt\": ...}"}
             if let Some(inner_comment_str) = obj.get("Comment").and_then(|v| v.as_str()) {
                 let inner_trimmed =
                     inner_comment_str.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
@@ -221,37 +265,38 @@ fn try_extract_raw_nai_json(
                     if let Ok(serde_json::Value::Object(inner_map)) =
                         serde_json::from_str::<serde_json::Value>(inner_trimmed)
                     {
+                        let wrap_title = obj
+                            .get("Title")
+                            .and_then(|v| v.as_str())
+                            .or(hints.title);
                         let wrap_sw = obj
                             .get("Software")
                             .and_then(|v| v.as_str())
-                            .or(outer_software);
+                            .or(hints.software);
                         let wrap_src = obj
                             .get("Source")
                             .and_then(|v| v.as_str())
-                            .or(outer_source);
+                            .or(hints.source);
                         let wrap_desc = obj
                             .get("Description")
                             .and_then(|v| v.as_str())
-                            .or(outer_description);
+                            .or(hints.description);
+                        let wrap_gen_time = obj
+                            .get("Generation_time")
+                            .and_then(|v| v.as_str())
+                            .or(hints.generation_time);
                         let hint_nai = wrap_sw.map_or(false, contains_novelai_ascii)
                             || wrap_src.map_or(false, contains_novelai_ascii);
 
                         if is_nai_json_object(&inner_map, hint_nai) {
                             let source = resolve_source_model_name(&inner_map, wrap_src, wrap_sw);
-                            let description = if !inner_map.contains_key("prompt")
-                                && !inner_map.contains_key("v4_prompt")
-                            {
-                                wrap_desc
-                                    .map(|s| s.replace('\0', ""))
-                                    .map(|s| s.trim().to_string())
-                                    .filter(|s| !s.is_empty())
-                            } else {
-                                None
-                            };
+                            let description = resolve_description(&inner_map, wrap_desc);
                             return Some(NaiClipboardMetadata {
-                                comment_json: inner_trimmed.as_bytes().to_vec(),
-                                source,
+                                title: preserve_optional_text(wrap_title),
                                 description,
+                                source,
+                                generation_time: preserve_optional_text(wrap_gen_time),
+                                comment_json: inner_trimmed.as_bytes().to_vec(),
                             });
                         }
                     }
@@ -261,20 +306,23 @@ fn try_extract_raw_nai_json(
             // パターン 2: {"generation_data": {...}} 単一ラッパー
             if obj.len() == 1 {
                 if let Some(serde_json::Value::Object(gen_map)) = obj.get("generation_data") {
-                    let hint_nai = outer_software.map_or(false, contains_novelai_ascii)
-                        || outer_source.map_or(false, contains_novelai_ascii);
+                    let hint_nai = hints.software.map_or(false, contains_novelai_ascii)
+                        || hints.source.map_or(false, contains_novelai_ascii);
                     if is_nai_json_object(gen_map, hint_nai) {
                         if let Some(inner_raw) = slice_inner_generation_data_raw(raw_obj_str) {
                             if !inner_raw.as_bytes().contains(&0) {
                                 let source = resolve_source_model_name(
                                     gen_map,
-                                    outer_source,
-                                    outer_software,
+                                    hints.source,
+                                    hints.software,
                                 );
+                                let description = resolve_description(gen_map, hints.description);
                                 return Some(NaiClipboardMetadata {
-                                    comment_json: inner_raw.as_bytes().to_vec(),
+                                    title: preserve_optional_text(hints.title),
+                                    description,
                                     source,
-                                    description: None,
+                                    generation_time: preserve_optional_text(hints.generation_time),
+                                    comment_json: inner_raw.as_bytes().to_vec(),
                                 });
                             }
                         }
@@ -283,23 +331,17 @@ fn try_extract_raw_nai_json(
             }
 
             // パターン 3: 直接 NAI Comment JSON（元のバイト列をそのまま保持）
-            let hint_nai = outer_software.map_or(false, contains_novelai_ascii)
-                || outer_source.map_or(false, contains_novelai_ascii);
+            let hint_nai = hints.software.map_or(false, contains_novelai_ascii)
+                || hints.source.map_or(false, contains_novelai_ascii);
             if is_nai_json_object(&obj, hint_nai) && !raw_obj_str.as_bytes().contains(&0) {
-                let source = resolve_source_model_name(&obj, outer_source, outer_software);
-                let description =
-                    if !obj.contains_key("prompt") && !obj.contains_key("v4_prompt") {
-                        outer_description
-                            .map(|s| s.replace('\0', ""))
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty())
-                    } else {
-                        None
-                    };
+                let source = resolve_source_model_name(&obj, hints.source, hints.software);
+                let description = resolve_description(&obj, hints.description);
                 return Some(NaiClipboardMetadata {
-                    comment_json: raw_obj_str.as_bytes().to_vec(),
-                    source,
+                    title: preserve_optional_text(hints.title),
                     description,
+                    source,
+                    generation_time: preserve_optional_text(hints.generation_time),
+                    comment_json: raw_obj_str.as_bytes().to_vec(),
                 });
             }
 
@@ -403,21 +445,24 @@ pub(crate) fn extract_nai_clipboard_metadata(
     if container == "png" {
         let (chunks, _chunk_types, _w, _h, color_type) =
             crate::metadata::parse_png_chunks_with_dimensions_and_types(file_path);
+        let outer_title = chunks.get("Title").map(|s| s.as_str());
         let outer_software = chunks.get("Software").map(|s| s.as_str());
         let outer_source = chunks.get("Source").map(|s| s.as_str());
         let outer_desc = chunks
             .get("Description")
             .or_else(|| chunks.get("ImageDescription"))
             .map(|s| s.as_str());
+        let outer_generation_time = chunks.get("Generation_time").map(|s| s.as_str());
+        let png_hints = OuterNaiHints {
+            title: outer_title,
+            description: outer_desc,
+            software: outer_software,
+            source: outer_source,
+            generation_time: outer_generation_time,
+        };
 
         if let Some(comment) = chunks.get("Comment") {
-            if let Some(meta) = try_extract_raw_nai_json(
-                comment.as_bytes(),
-                false,
-                outer_software,
-                outer_source,
-                outer_desc,
-            ) {
+            if let Some(meta) = try_extract_raw_nai_json(comment.as_bytes(), false, png_hints) {
                 return Some(meta);
             }
         }
@@ -426,13 +471,7 @@ pub(crate) fn extract_nai_clipboard_metadata(
         if color_type == 6 || color_type == 4 {
             if let Some((stealth, _)) = crate::metadata::extract_stealth_pnginfo_with_type(file_path)
             {
-                if let Some(meta) = try_extract_raw_nai_json(
-                    stealth.as_bytes(),
-                    false,
-                    outer_software,
-                    outer_source,
-                    outer_desc,
-                ) {
+                if let Some(meta) = try_extract_raw_nai_json(stealth.as_bytes(), false, png_hints) {
                     return Some(meta);
                 }
             }
@@ -453,9 +492,11 @@ pub(crate) fn extract_nai_clipboard_metadata(
                     decoded_height,
                 ) {
                     return Some(NaiClipboardMetadata {
-                        comment_json,
+                        title: preserve_optional_text(outer_title),
+                        description: preserve_optional_text(Some(desc)),
                         source,
-                        description: None,
+                        generation_time: preserve_optional_text(outer_generation_time),
+                        comment_json,
                     });
                 }
             }
@@ -489,6 +530,12 @@ pub(crate) fn extract_nai_clipboard_metadata(
         });
         let outer_desc = outer_desc_owned.as_deref().filter(|s| !s.is_empty());
 
+        let exif_hints = OuterNaiHints {
+            description: outer_desc,
+            software: outer_software,
+            ..OuterNaiHints::default()
+        };
+
         // 1. 直接 JSON 取得候補（元バイト列を最優先で保持）
         let raw_candidates: &[(&str, bool)] = &[
             ("Comment", false),
@@ -498,13 +545,19 @@ pub(crate) fn extract_nai_clipboard_metadata(
         ];
         for &(key, strip_exif_prefix) in raw_candidates {
             if let Some(bytes) = exif_data.get(key) {
-                if let Some(meta) = try_extract_raw_nai_json(
-                    bytes,
-                    strip_exif_prefix,
-                    outer_software,
-                    None,
-                    outer_desc,
-                ) {
+                // ImageDescription 自体が JSON 候補である場合は生 JSON を Description に流用せず、
+                // JSON 内の Description または prompt から解決する
+                let candidate_hints = if key == "ImageDescription" {
+                    OuterNaiHints {
+                        software: outer_software,
+                        ..OuterNaiHints::default()
+                    }
+                } else {
+                    exif_hints
+                };
+                if let Some(meta) =
+                    try_extract_raw_nai_json(bytes, strip_exif_prefix, candidate_hints)
+                {
                     return Some(meta);
                 }
             }
@@ -521,13 +574,9 @@ pub(crate) fn extract_nai_clipboard_metadata(
                         .windows(9)
                         .position(|w| w == b"{\"prompt\"" || w == b"{\"v4_pro")
                     {
-                        if let Some(meta) = try_extract_raw_nai_json(
-                            &search_buf[pos..],
-                            false,
-                            outer_software,
-                            None,
-                            outer_desc,
-                        ) {
+                        if let Some(meta) =
+                            try_extract_raw_nai_json(&search_buf[pos..], false, exif_hints)
+                        {
                             return Some(meta);
                         }
                     }
@@ -539,13 +588,9 @@ pub(crate) fn extract_nai_clipboard_metadata(
         if container == "webp" {
             if let Some((stealth, _)) = crate::metadata::extract_stealth_pnginfo_with_type(file_path)
             {
-                if let Some(meta) = try_extract_raw_nai_json(
-                    stealth.as_bytes(),
-                    false,
-                    outer_software,
-                    None,
-                    outer_desc,
-                ) {
+                if let Some(meta) =
+                    try_extract_raw_nai_json(stealth.as_bytes(), false, exif_hints)
+                {
                     return Some(meta);
                 }
             }
@@ -588,9 +633,11 @@ pub(crate) fn extract_nai_clipboard_metadata(
                 decoded_height,
             ) {
                 return Some(NaiClipboardMetadata {
-                    comment_json,
+                    title: None,
+                    description: preserve_optional_text(Some(prompt.trim())),
                     source,
-                    description: None,
+                    generation_time: None,
+                    comment_json,
                 });
             }
         }
@@ -619,7 +666,8 @@ fn append_png_text_chunk(out: &mut Vec<u8>, keyword: &str, value: &[u8]) {
 
 /// デコード済み画像と NovelAI メタデータから、メモリ上で `tEXt` チャンク入り PNG バイト列を生成する。
 /// アルファチャンネルを持つ元画像は RGBA8（Stealth 情報を含むアルファ値を保持）、
-/// 不透明画像（JPEG 等）は RGB8 として高速にエンコードし、IHDR 直後に `Software` / `Source` / `Comment` を挿入する。
+/// 不透明画像（JPEG 等）は RGB8 として高速にエンコードし、IHDR 直後に
+/// `Title` / `Description` / `Software` / `Source` / `Generation_time` / `Comment` を挿入する。
 pub(crate) fn encode_png_with_nai_metadata(
     img: &DynamicImage,
     rgba: &RgbaImage,
@@ -653,23 +701,35 @@ pub(crate) fn encode_png_with_nai_metadata(
 
     let extra_cap = 64
         + meta.comment_json.len()
+        + meta.title.as_ref().map_or(0, |s| s.len() + 24)
+        + meta.description.as_ref().map_or(0, |s| s.len() + 24)
         + meta.source.as_ref().map_or(0, |s| s.len() + 24)
-        + meta.description.as_ref().map_or(0, |s| s.len() + 24);
+        + meta.generation_time.as_ref().map_or(0, |s| s.len() + 32);
     let mut out = Vec::with_capacity(base_png.len() + extra_cap);
 
     // 1. PNG シグネチャ + IHDR
     out.extend_from_slice(&base_png[..ihdr_end]);
 
-    // 2. NovelAI tEXt チャンク群（Software=NovelAI, Source, 必要時 Description, Comment）
+    // 2. NovelAI tEXt チャンク群（NAI 生成 PNG と同一順序: Title / Description / Software / Source / Generation_time / Comment）
+    if let Some(ref title) = meta.title {
+        if !title.is_empty() && !title.as_bytes().contains(&0) {
+            append_png_text_chunk(&mut out, "Title", title.as_bytes());
+        }
+    }
+    if let Some(ref desc) = meta.description {
+        if !desc.is_empty() && !desc.as_bytes().contains(&0) {
+            append_png_text_chunk(&mut out, "Description", desc.as_bytes());
+        }
+    }
     append_png_text_chunk(&mut out, "Software", b"NovelAI");
     if let Some(ref src) = meta.source {
         if !src.is_empty() && !src.as_bytes().contains(&0) {
             append_png_text_chunk(&mut out, "Source", src.as_bytes());
         }
     }
-    if let Some(ref desc) = meta.description {
-        if !desc.is_empty() && !desc.as_bytes().contains(&0) {
-            append_png_text_chunk(&mut out, "Description", desc.as_bytes());
+    if let Some(ref gen_time) = meta.generation_time {
+        if !gen_time.is_empty() && !gen_time.as_bytes().contains(&0) {
+            append_png_text_chunk(&mut out, "Generation_time", gen_time.as_bytes());
         }
     }
     append_png_text_chunk(&mut out, "Comment", &meta.comment_json);
@@ -990,6 +1050,10 @@ mod tests {
             .expect("JPEG COM の NAI JSON が検出されること");
         assert_eq!(nai_meta.source.as_deref(), Some("NovelAI Diffusion V4.5 Full"));
         assert_eq!(
+            nai_meta.description.as_deref(),
+            Some("1girl, 日本語テスト, best quality")
+        );
+        assert_eq!(
             nai_meta.comment_json,
             raw_json.as_bytes(),
             "Comment JSON は再シリアライズされず元バイト列がそのまま保持されること"
@@ -1006,6 +1070,7 @@ mod tests {
         assert_eq!(
             text_chunks,
             vec![
+                ("Description".to_string(), "1girl, 日本語テスト, best quality".as_bytes().to_vec()),
                 ("Software".to_string(), b"NovelAI".to_vec()),
                 ("Source".to_string(), b"NovelAI Diffusion V4.5 Full".to_vec()),
                 ("Comment".to_string(), raw_json.as_bytes().to_vec()),
@@ -1029,9 +1094,11 @@ mod tests {
         });
         let dyn_rgba = DynamicImage::ImageRgba8(rgba_img.clone());
         let seed_meta = NaiClipboardMetadata {
-            comment_json: raw_json.as_bytes().to_vec(),
-            source: Some("NovelAI Diffusion V5".to_string()),
+            title: None,
             description: None,
+            source: Some("NovelAI Diffusion V5".to_string()),
+            generation_time: None,
+            comment_json: raw_json.as_bytes().to_vec(),
         };
         let seed_png_bytes = encode_png_with_nai_metadata(&dyn_rgba, &rgba_img, &seed_meta).unwrap();
         std::fs::write(&src_png_path, &seed_png_bytes).unwrap();
@@ -1064,20 +1131,134 @@ mod tests {
             "Comment": inner_json
         })
         .to_string();
-        let wrapped_meta =
-            try_extract_raw_nai_json(wrapper_json.as_bytes(), false, None, None, None).unwrap();
+        let wrapped_meta = try_extract_raw_nai_json(
+            wrapper_json.as_bytes(),
+            false,
+            OuterNaiHints::default(),
+        )
+        .unwrap();
         assert_eq!(wrapped_meta.comment_json, inner_json.as_bytes());
         assert_eq!(
             wrapped_meta.source.as_deref(),
             Some("NovelAI Diffusion V4.5 Curated")
         );
+        assert_eq!(wrapped_meta.description.as_deref(), Some("forest"));
 
         // Case 3: EXIF UserComment の ASCII\0\0\0 プレフィックス除去で生 JSON がそのまま取れること
         let mut exif_uc = b"ASCII\0\0\0".to_vec();
         exif_uc.extend_from_slice(inner_json.as_bytes());
         exif_uc.push(0);
-        let exif_meta = try_extract_raw_nai_json(&exif_uc, true, Some("NovelAI"), None, None).unwrap();
+        let exif_meta = try_extract_raw_nai_json(
+            &exif_uc,
+            true,
+            OuterNaiHints {
+                software: Some("NovelAI"),
+                ..OuterNaiHints::default()
+            },
+        )
+        .unwrap();
         assert_eq!(exif_meta.comment_json, inner_json.as_bytes());
+        assert_eq!(exif_meta.description.as_deref(), Some("forest"));
+    }
+
+    #[test]
+    fn test_png_with_description_title_and_generation_time_preserves_all_chunks_and_raw_comment() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let src_png_path = temp_dir.path().join("nai_full_chunks.png");
+
+        let raw_json = r#"{"request_type": "PromptGenerateRequest", "prompt": "1girl, fallback prompt, best quality", "steps": 28, "scale": 5.0, "seed": 999888, "uc": "lowres", "signed_hash": "xyz=="}"#;
+        let original_title = "AI generated image";
+        let original_desc = "1girl, original description prompt, best quality";
+        let original_source = "NovelAI Diffusion V4.5 Full 4BDE2A90";
+        let original_gen_time = "2026-12-12 15:00:00";
+
+        let rgba_img = RgbaImage::from_fn(12, 10, |x, y| Rgba([(x * 15) as u8, (y * 20) as u8, 128, 255]));
+        let dyn_rgba = DynamicImage::ImageRgba8(rgba_img.clone());
+        let seed_meta = NaiClipboardMetadata {
+            title: Some(original_title.to_string()),
+            description: Some(original_desc.to_string()),
+            source: Some(original_source.to_string()),
+            generation_time: Some(original_gen_time.to_string()),
+            comment_json: raw_json.as_bytes().to_vec(),
+        };
+        let seed_png_bytes = encode_png_with_nai_metadata(&dyn_rgba, &rgba_img, &seed_meta).unwrap();
+        std::fs::write(&src_png_path, &seed_png_bytes).unwrap();
+
+        let src_str = src_png_path.to_str().unwrap();
+        let decoded_in = decode_image_for_clipboard(src_str).unwrap();
+        let decoded_rgba = decoded_in.to_rgba8();
+        let extracted = extract_nai_clipboard_metadata(src_str, 12, 10)
+            .expect("NAI PNG のメタデータが抽出されること");
+
+        assert_eq!(extracted.title.as_deref(), Some(original_title));
+        assert_eq!(
+            extracted.description.as_deref(),
+            Some(original_desc),
+            "元画像の Description tEXt が Comment.prompt で上書きされずそのまま保持されること"
+        );
+        assert_eq!(extracted.source.as_deref(), Some(original_source));
+        assert_eq!(extracted.generation_time.as_deref(), Some(original_gen_time));
+        assert_eq!(
+            extracted.comment_json,
+            raw_json.as_bytes(),
+            "Comment JSON は再シリアライズされず元バイト列のまま保持されること"
+        );
+
+        let out_png = encode_png_with_nai_metadata(&decoded_in, &decoded_rgba, &extracted).unwrap();
+        let out_decoded = image::load_from_memory_with_format(&out_png, ImageFormat::Png).unwrap();
+        assert_eq!((out_decoded.width(), out_decoded.height()), (12, 10));
+
+        let text_chunks = parse_and_verify_png_text_chunks(&out_png);
+        assert_eq!(
+            text_chunks,
+            vec![
+                ("Title".to_string(), original_title.as_bytes().to_vec()),
+                ("Description".to_string(), original_desc.as_bytes().to_vec()),
+                ("Software".to_string(), b"NovelAI".to_vec()),
+                ("Source".to_string(), original_source.as_bytes().to_vec()),
+                ("Generation_time".to_string(), original_gen_time.as_bytes().to_vec()),
+                ("Comment".to_string(), raw_json.as_bytes().to_vec()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_jpeg_com_without_description_synthesizes_description_from_comment_prompt() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let jpg_path = temp_dir.path().join("com_only_prompt.jpg");
+
+        let raw_json = r#"{"prompt": "1girl, starry sky, masterpiece", "uc": "worst quality", "steps": 23, "scale": 5.5, "seed": 777111, "request_type": "PromptGenerateRequest", "model_name": "NovelAI Diffusion V5"}"#;
+        let com_seg = make_jpeg_com_segment(raw_json.as_bytes());
+        let jpg_bytes = build_decodable_jpeg_with_segments(16, 16, &com_seg);
+        std::fs::write(&jpg_path, &jpg_bytes).unwrap();
+        let jpg_str = jpg_path.to_str().unwrap();
+
+        let img = decode_image_for_clipboard(jpg_str).unwrap();
+        let rgba = img.to_rgba8();
+        let meta = extract_nai_clipboard_metadata(jpg_str, 16, 16)
+            .expect("Description なし JPEG COM からメタデータが抽出されること");
+
+        assert_eq!(meta.title, None);
+        assert_eq!(meta.generation_time, None);
+        assert_eq!(
+            meta.description.as_deref(),
+            Some("1girl, starry sky, masterpiece"),
+            "Description がない形式でも Comment JSON の prompt から Description が補完されること"
+        );
+        assert_eq!(meta.source.as_deref(), Some("NovelAI Diffusion V5"));
+        assert_eq!(meta.comment_json, raw_json.as_bytes());
+
+        let out_png = encode_png_with_nai_metadata(&img, &rgba, &meta).unwrap();
+        let text_chunks = parse_and_verify_png_text_chunks(&out_png);
+        assert_eq!(
+            text_chunks,
+            vec![
+                ("Description".to_string(), b"1girl, starry sky, masterpiece".to_vec()),
+                ("Software".to_string(), b"NovelAI".to_vec()),
+                ("Source".to_string(), b"NovelAI Diffusion V5".to_vec()),
+                ("Comment".to_string(), raw_json.as_bytes().to_vec()),
+            ]
+        );
     }
 
     #[test]
@@ -1139,6 +1320,7 @@ mod tests {
 
         let png_bytes = encode_png_with_nai_metadata(&img, &rgba, &meta).unwrap();
         let chunks = parse_and_verify_png_text_chunks(&png_bytes);
+        assert!(chunks.iter().any(|(k, v)| k == "Description" && v == b"1girl, silver short hair, portrait"));
         assert!(chunks.iter().any(|(k, v)| k == "Software" && v == b"NovelAI"));
         assert!(chunks.iter().any(|(k, v)| k == "Source" && v == b"NovelAI Diffusion V5"));
         assert!(chunks.iter().any(|(k, v)| k == "Comment" && v == &meta.comment_json));
@@ -1175,9 +1357,22 @@ mod tests {
 
         // 3. ComfyUI ノードグラフ JSON のみを持つ PNG
         let comfy_json = r#"{"1": {"class_type": "KSampler", "inputs": {"seed": 1}}, "2": {"class_type": "CLIPTextEncode", "inputs": {"text": "cat"}}}"#;
-        assert!(try_extract_raw_nai_json(comfy_json.as_bytes(), false, None, None, None).is_none());
+        assert!(try_extract_raw_nai_json(
+            comfy_json.as_bytes(),
+            false,
+            OuterNaiHints::default()
+        )
+        .is_none());
         let comfy_workflow = r#"{"nodes": [{"id": 1}], "links": []}"#;
-        assert!(try_extract_raw_nai_json(comfy_workflow.as_bytes(), false, Some("NovelAI"), None, None).is_none());
+        assert!(try_extract_raw_nai_json(
+            comfy_workflow.as_bytes(),
+            false,
+            OuterNaiHints {
+                software: Some("NovelAI"),
+                ..OuterNaiHints::default()
+            }
+        )
+        .is_none());
 
         // 4. 再構成不能（プロンプト空）の場合はエラーにせず None を返す
         assert!(reconstruct_nai_comment_json("   ", "", Some("NovelAI Diffusion V5"), 64, 64).is_none());
