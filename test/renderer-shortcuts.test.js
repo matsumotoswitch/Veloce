@@ -180,6 +180,26 @@ describe('Renderer Global Shortcuts & Focus Management', () => {
       expect(window.veloceAPI.getFileByIndex).not.toHaveBeenCalled();
       expect(window.veloceAPI.copyImageToClipboard).not.toHaveBeenCalled();
     });
+
+    it('should show error notification when copyImageToClipboard rejects instead of failing silently', async () => {
+      appState.selectedIndex = 1;
+      appState.selection.add(1);
+      window.veloceAPI.copyImageToClipboard = vi.fn().mockRejectedValue(new Error('clipboard busy'));
+      const toastSpy = vi.spyOn(uiManager, 'showToast').mockImplementation(() => {});
+      const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      try {
+        const event = new window.KeyboardEvent('keydown', { key: 'c', ctrlKey: true, cancelable: true });
+        await globalKeydownHandler(event);
+        await new Promise(resolve => setTimeout(resolve, 0));
+
+        expect(window.veloceAPI.copyImageToClipboard).toHaveBeenCalledWith('/path/to/1.jpg');
+        expect(toastSpy).toHaveBeenCalledWith('画像のコピーに失敗しました', 3000, null, 'error');
+      } finally {
+        toastSpy.mockRestore();
+        errSpy.mockRestore();
+      }
+    });
   });
 
   describe('Other Global Shortcuts', () => {

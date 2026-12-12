@@ -21,6 +21,7 @@ use std::time::UNIX_EPOCH;
 use tauri::Manager;
 
 pub mod audio;
+pub mod clipboard;
 pub mod drag_out;
 pub mod duplicates;
 pub mod smart_folder;
@@ -2942,26 +2943,14 @@ async fn trash_folder(app: tauri::AppHandle, folder_path: String) -> Result<Fold
     }))
 }
 
+/// 指定画像ファイルをデコードし、NovelAI メタデータを含む場合は `tEXt` 入り `"PNG"` と
+/// ピクセル形式（`CF_DIBV5`）の両方をクリップボードへ書き込む。
+/// NAI メタデータを持たない通常画像は従来通りピクセルのみを書き込む。
 #[tauri::command]
 async fn copy_image_to_clipboard(file_path: String) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
-        // 画像をデコードしてピクセルデータを抽出し、クリップボードに書き込む
-        if let Ok(img) = image::open(&file_path) {
-            let rgba = img.to_rgba8();
-            let (width, height) = rgba.dimensions();
-            let image_data = arboard::ImageData {
-                width: width as usize,
-                height: height as usize,
-                bytes: std::borrow::Cow::Borrowed(rgba.as_raw()),
-            };
-            if let Ok(mut clipboard) = arboard::Clipboard::new() {
-                let _ = clipboard.set_image(image_data);
-            }
-        }
-    })
-    .await
-    .unwrap_or(());
-    Ok(())
+    tokio::task::spawn_blocking(move || crate::clipboard::copy_image_file_to_clipboard(&file_path))
+        .await
+        .map_err(|e| format!("Clipboard task failed: {e}"))?
 }
 
 

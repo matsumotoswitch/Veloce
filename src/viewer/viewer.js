@@ -2308,28 +2308,34 @@ window.addEventListener('keydown', async (e) => {
     }
 
     if (viewerState.currentImagePath) {
-      window.veloceAPI.copyImageToClipboard(viewerState.currentImagePath);
-      // 画像のコピーとシャッターフラッシュエフェクトの適用
-      let flash = document.getElementById('viewer-flash-effect');
-      if (!flash) {
-        flash = document.createElement('div');
-        flash.id = 'viewer-flash-effect';
-        document.body.appendChild(flash);
-      }
-      
-      flash.style.transition = 'none';
-      flash.style.opacity = '0.35';
-      
-      requestAnimationFrame(() => {
-        requestAnimationFrame(() => {
-          flash.style.transition = '';
-          flash.style.opacity = '0';
-        });
-      });
+      Promise.resolve(window.veloceAPI.copyImageToClipboard(viewerState.currentImagePath))
+        .then(() => {
+          // 画像のコピーとシャッターフラッシュエフェクトの適用
+          let flash = document.getElementById('viewer-flash-effect');
+          if (!flash) {
+            flash = document.createElement('div');
+            flash.id = 'viewer-flash-effect';
+            document.body.appendChild(flash);
+          }
 
-      // コピー完了を通知するトーストの表示
-      showToast('画像をクリップボードにコピーしました', 3000, 'success');
-	}
+          flash.style.transition = 'none';
+          flash.style.opacity = '0.35';
+
+          requestAnimationFrame(() => {
+            requestAnimationFrame(() => {
+              flash.style.transition = '';
+              flash.style.opacity = '0';
+            });
+          });
+
+          // コピー完了を通知するトーストの表示
+          showToast('画像をクリップボードにコピーしました', 3000, 'success');
+        })
+        .catch((err) => {
+          console.error('Failed to copy image to clipboard:', err);
+          showToast('画像のコピーに失敗しました', 3000, 'error');
+        });
+    }
   }
 });
 

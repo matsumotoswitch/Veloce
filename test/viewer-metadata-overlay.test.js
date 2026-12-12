@@ -405,6 +405,29 @@ describe('Viewer Metadata Overlay (A-4)', () => {
     expect(window.veloceAPI.copyImageToClipboard).toHaveBeenCalledWith('C:\\images\\test_character.png');
   });
 
+  it('ビューアで copyImageToClipboard が失敗したときはエラートーストが表示されること', async () => {
+    viewerState.currentImagePath = 'C:\\images\\broken_copy.jpg';
+    window.veloceAPI.copyImageToClipboard = vi.fn().mockRejectedValue(new Error('decode error'));
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(window, 'getSelection').mockReturnValue({
+      isCollapsed: true,
+      toString: () => ''
+    });
+
+    try {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'c', ctrlKey: true, bubbles: true, cancelable: true }));
+      await new Promise(resolve => setTimeout(resolve, 0));
+
+      const toastContainer = document.getElementById('toast-container');
+      expect(toastContainer).not.toBeNull();
+      const errorToast = toastContainer.querySelector('.toast-message.error');
+      expect(errorToast).not.toBeNull();
+      expect(errorToast.textContent).toContain('画像のコピーに失敗しました');
+    } finally {
+      errSpy.mockRestore();
+    }
+  });
+
   it('キャラクター位置情報を持つ画像のメタデータオーバーレイをエラーなく正常に描画できること', async () => {
     window.veloceAPI.parseMetadata = vi.fn().mockResolvedValue({
       source: 'NovelAI',

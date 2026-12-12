@@ -2180,61 +2180,67 @@ export const globalKeydownHandler = async (e) => {
       const idx = appState.selectedIndex;
       window.veloceAPI.getFileByIndex(idx).then(file => {
         if (file) {
-          window.veloceAPI.copyImageToClipboard(file.path);
-          showNotification('画像をクリップボードにコピーしました', 'success');
+          Promise.resolve(window.veloceAPI.copyImageToClipboard(file.path))
+            .then(() => {
+              showNotification('画像をクリップボードにコピーしました', 'success');
 
-          // 対象要素（サムネイルまたはリスト行）の領域にシャッターフラッシュエフェクトを適用
-          const applyFlash = (el) => {
-            if (!el) return;
-            const rect = el.getBoundingClientRect();
-            if (rect.width === 0 || rect.height === 0) return;
+              // 対象要素（サムネイルまたはリスト行）の領域にシャッターフラッシュエフェクトを適用
+              const applyFlash = (el) => {
+                if (!el) return;
+                const rect = el.getBoundingClientRect();
+                if (rect.width === 0 || rect.height === 0) return;
 
-            // スクロールコンテナ等のクリッピング領域を取得して、可視範囲のみにフラッシュを制限する
-            const container = el.closest('#center-top, #center-bottom');
-            let top = rect.top;
-            let left = rect.left;
-            let width = rect.width;
-            let height = rect.height;
+                // スクロールコンテナ等のクリッピング領域を取得して、可視範囲のみにフラッシュを制限する
+                const container = el.closest('#center-top, #center-bottom');
+                let top = rect.top;
+                let left = rect.left;
+                let width = rect.width;
+                let height = rect.height;
 
-            if (container) {
-              const containerRect = container.getBoundingClientRect();
-              top = Math.max(rect.top, containerRect.top);
-              left = Math.max(rect.left, containerRect.left);
-              const bottom = Math.min(rect.bottom, containerRect.bottom);
-              const right = Math.min(rect.right, containerRect.right);
-              width = right - left;
-              height = bottom - top;
-            }
+                if (container) {
+                  const containerRect = container.getBoundingClientRect();
+                  top = Math.max(rect.top, containerRect.top);
+                  left = Math.max(rect.left, containerRect.left);
+                  const bottom = Math.min(rect.bottom, containerRect.bottom);
+                  const right = Math.min(rect.right, containerRect.right);
+                  width = right - left;
+                  height = bottom - top;
+                }
 
-            // 要素がコンテナの可視範囲外（完全に隠れている）場合はエフェクトを表示しない
-            if (width <= 0 || height <= 0) return;
+                // 要素がコンテナの可視範囲外（完全に隠れている）場合はエフェクトを表示しない
+                if (width <= 0 || height <= 0) return;
 
-            const flash = document.createElement('div');
-            flash.className = 'thumbnail-flash-effect';
-            flash.style.top = top + 'px';
-            flash.style.left = left + 'px';
-            flash.style.width = width + 'px';
-            flash.style.height = height + 'px';
-            document.body.appendChild(flash);
+                const flash = document.createElement('div');
+                flash.className = 'thumbnail-flash-effect';
+                flash.style.top = top + 'px';
+                flash.style.left = left + 'px';
+                flash.style.width = width + 'px';
+                flash.style.height = height + 'px';
+                document.body.appendChild(flash);
 
-            const animation = flash.animate([
-              { opacity: 1 },
-              { opacity: 0 }
-            ], {
-              duration: 600,
-              easing: 'cubic-bezier(0.16, 1, 0.3, 1)'
+                const animation = flash.animate([
+                  { opacity: 1 },
+                  { opacity: 0 }
+                ], {
+                  duration: 600,
+                  easing: 'cubic-bezier(0.16, 1, 0.3, 1)'
+                });
+
+                animation.onfinish = () => {
+                  if (flash.parentNode) flash.remove();
+                };
+              };
+
+              // 現在の表示モードに応じた要素にエフェクトを適用
+              if (file && uiManager._domByPath) {
+                const domItem = uiManager._domByPath.get(file.path);
+                if (domItem) applyFlash(domItem);
+              }
+            })
+            .catch((err) => {
+              console.error('Failed to copy image to clipboard:', err);
+              showNotification('画像のコピーに失敗しました', 'error');
             });
-
-            animation.onfinish = () => {
-              if (flash.parentNode) flash.remove();
-            };
-          };
-
-          // 現在の表示モードに応じた要素にエフェクトを適用
-          if (file && uiManager._domByPath) {
-            const domItem = uiManager._domByPath.get(file.path);
-            if (domItem) applyFlash(domItem);
-          }
         }
       });
     }
