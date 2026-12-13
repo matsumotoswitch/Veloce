@@ -4944,6 +4944,103 @@ fn bring_main_window_to_front(window: &tauri::Window) {
     }
 }
 
+/// `ICoreWebView2Settings3` の COM IID (`{FDB5AB74-AF33-4854-84F0-0A631DEB5EBA}`)
+#[cfg(target_os = "windows")]
+const IID_ICOREWEBVIEW2SETTINGS3: windows_core::GUID =
+    windows_core::GUID::from_u128(0xfdb5ab74_af33_4854_84f0_0a631deb5eba);
+
+/// `ICoreWebView2Settings` 生 COM ポインタから `ICoreWebView2Settings3` を照会し、
+/// `SetAreBrowserAcceleratorKeysEnabled(FALSE)` を呼び出す。
+/// `QueryInterface` で取得した参照は終了時に必ず `Release` する。
+#[cfg(target_os = "windows")]
+unsafe fn set_are_browser_accelerator_keys_disabled_raw(
+    settings_ptr: *mut std::ffi::c_void,
+) -> Result<(), i32> {
+    const E_POINTER_I32: i32 = 0x8000_4003_u32 as i32;
+    const VTABLE_QUERY_INTERFACE: usize = 0;
+    const VTABLE_RELEASE: usize = 2;
+    // IUnknown(3) + ICoreWebView2Settings(18) + ICoreWebView2Settings2(2) + AreBrowserAcceleratorKeysEnabled(1) = 24
+    const VTABLE_SET_ARE_BROWSER_ACCELERATOR_KEYS_ENABLED: usize = 24;
+
+    if settings_ptr.is_null() {
+        return Err(E_POINTER_I32);
+    }
+
+    let vtbl = *(settings_ptr as *const *const *const std::ffi::c_void);
+    if vtbl.is_null() {
+        return Err(E_POINTER_I32);
+    }
+
+    type QueryInterfaceFn = unsafe extern "system" fn(
+        this: *mut std::ffi::c_void,
+        riid: *const windows_core::GUID,
+        ppv: *mut *mut std::ffi::c_void,
+    ) -> i32;
+    type ReleaseFn = unsafe extern "system" fn(this: *mut std::ffi::c_void) -> u32;
+    type SetAreBrowserAcceleratorKeysEnabledFn =
+        unsafe extern "system" fn(this: *mut std::ffi::c_void, enabled: i32) -> i32;
+
+    let query_interface: QueryInterfaceFn =
+        std::mem::transmute(*vtbl.add(VTABLE_QUERY_INTERFACE));
+    let mut settings3_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+    let qi_hr = query_interface(settings_ptr, &IID_ICOREWEBVIEW2SETTINGS3, &mut settings3_ptr);
+    if qi_hr < 0 || settings3_ptr.is_null() {
+        return Err(qi_hr);
+    }
+
+    struct ComReleaseGuard(*mut std::ffi::c_void);
+    impl Drop for ComReleaseGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let vtbl = *(self.0 as *const *const *const std::ffi::c_void);
+                if !vtbl.is_null() {
+                    let release: ReleaseFn = std::mem::transmute(*vtbl.add(VTABLE_RELEASE));
+                    release(self.0);
+                }
+            }
+        }
+    }
+    let _release_guard = ComReleaseGuard(settings3_ptr);
+
+    let vtbl3 = *(settings3_ptr as *const *const *const std::ffi::c_void);
+    if vtbl3.is_null() {
+        return Err(E_POINTER_I32);
+    }
+    let set_enabled: SetAreBrowserAcceleratorKeysEnabledFn =
+        std::mem::transmute(*vtbl3.add(VTABLE_SET_ARE_BROWSER_ACCELERATOR_KEYS_ENABLED));
+    let set_hr = set_enabled(settings3_ptr, 0);
+    if set_hr < 0 {
+        return Err(set_hr);
+    }
+    Ok(())
+}
+
+/// Windows WebView2 の組み込みブラウザアクセラレータキー（F3 / F7 / F12 / Ctrl+P / Ctrl+R / Ctrl+G 等）を無効化する。
+/// WebView2 側のブラウザ専用ショートカットのみを停止し、JavaScript の `keydown` イベントおよび
+/// テキスト編集系ショートカット（Ctrl+A/C/V/X/Z/Y・矢印・Home/End 等）はそのまま通す。
+#[cfg(target_os = "windows")]
+pub(crate) fn disable_webview2_browser_accelerator_keys(window: &tauri::Window) {
+    let _ = window.with_webview(|webview| unsafe {
+        let controller = webview.controller();
+        let Ok(core_webview) = controller.CoreWebView2() else {
+            return;
+        };
+        let Ok(settings) = core_webview.Settings() else {
+            return;
+        };
+        #[cfg(not(feature = "devtools"))]
+        {
+            let _ = settings.SetAreDevToolsEnabled(false);
+        }
+        let settings_ptr: *mut std::ffi::c_void =
+            std::ptr::read(&settings as *const _ as *const *mut std::ffi::c_void);
+        let _ = set_are_browser_accelerator_keys_disabled_raw(settings_ptr);
+    });
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn disable_webview2_browser_accelerator_keys(_window: &tauri::Window) {}
+
 fn main() {
     // Attach to parent console if running from command line (for debug logs)
     #[cfg(windows)]
@@ -5219,10 +5316,11 @@ fn main() {
 
             // 退避させた設定と、指定したデータディレクトリを使って自分でウィンドウを作成する
             for config in window_configs {
-                tauri::WindowBuilder::from_config(app, config)
+                let win = tauri::WindowBuilder::from_config(app, config)
                     .data_directory(data_dir.clone())
                     .min_inner_size(800.0, 600.0)
                     .build()?;
+                disable_webview2_browser_accelerator_keys(&win);
             }
 
             // 後発プロセスからの前面化要求を受け取り、既存メインウィンドウを復元・最前面化するリスナーを起動する
@@ -11895,5 +11993,103 @@ mod viewer_tests {
             |r| r.get(0),
         ).unwrap();
         assert_eq!(matched, "h2");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_set_are_browser_accelerator_keys_disabled_raw_calls_slot_24_and_releases() {
+        const E_NOINTERFACE_I32: i32 = 0x8000_4002_u32 as i32;
+
+        #[repr(C)]
+        struct MockSettings {
+            vtbl: *const [*const std::ffi::c_void; 25],
+            allow_settings3: bool,
+            queried_iid: Option<windows_core::GUID>,
+            set_enabled_arg: Option<i32>,
+            ref_count: i32,
+        }
+
+        unsafe extern "system" fn mock_qi(
+            this: *mut std::ffi::c_void,
+            riid: *const windows_core::GUID,
+            ppv: *mut *mut std::ffi::c_void,
+        ) -> i32 {
+            let obj = &mut *(this as *mut MockSettings);
+            obj.queried_iid = Some(*riid);
+            if obj.allow_settings3 && *riid == IID_ICOREWEBVIEW2SETTINGS3 {
+                obj.ref_count += 1;
+                *ppv = this;
+                0
+            } else {
+                *ppv = std::ptr::null_mut();
+                E_NOINTERFACE_I32
+            }
+        }
+
+        unsafe extern "system" fn mock_add_ref(this: *mut std::ffi::c_void) -> u32 {
+            let obj = &mut *(this as *mut MockSettings);
+            obj.ref_count += 1;
+            obj.ref_count as u32
+        }
+
+        unsafe extern "system" fn mock_release(this: *mut std::ffi::c_void) -> u32 {
+            let obj = &mut *(this as *mut MockSettings);
+            obj.ref_count -= 1;
+            obj.ref_count as u32
+        }
+
+        unsafe extern "system" fn mock_set_browser_accelerator_keys(
+            this: *mut std::ffi::c_void,
+            enabled: i32,
+        ) -> i32 {
+            let obj = &mut *(this as *mut MockSettings);
+            obj.set_enabled_arg = Some(enabled);
+            0
+        }
+
+        let mut vtbl: [*const std::ffi::c_void; 25] = [std::ptr::null(); 25];
+        vtbl[0] = mock_qi as *const std::ffi::c_void;
+        vtbl[1] = mock_add_ref as *const std::ffi::c_void;
+        vtbl[2] = mock_release as *const std::ffi::c_void;
+        vtbl[24] = mock_set_browser_accelerator_keys as *const std::ffi::c_void;
+
+        // 1. 正常系: QueryInterface(ICoreWebView2Settings3) -> slot 24 (FALSE=0) -> Release で ref_count が 0 に戻ること
+        let mut mock_ok = MockSettings {
+            vtbl: &vtbl,
+            allow_settings3: true,
+            queried_iid: None,
+            set_enabled_arg: None,
+            ref_count: 0,
+        };
+        let res = unsafe {
+            set_are_browser_accelerator_keys_disabled_raw(
+                &mut mock_ok as *mut MockSettings as *mut std::ffi::c_void,
+            )
+        };
+        assert!(res.is_ok());
+        assert_eq!(mock_ok.queried_iid, Some(IID_ICOREWEBVIEW2SETTINGS3));
+        assert_eq!(mock_ok.set_enabled_arg, Some(0));
+        assert_eq!(mock_ok.ref_count, 0);
+
+        // 2. Settings3 非対応ランタイム想定: E_NOINTERFACE を返しても安全に終了すること
+        let mut mock_no_iface = MockSettings {
+            vtbl: &vtbl,
+            allow_settings3: false,
+            queried_iid: None,
+            set_enabled_arg: None,
+            ref_count: 0,
+        };
+        let err_res = unsafe {
+            set_are_browser_accelerator_keys_disabled_raw(
+                &mut mock_no_iface as *mut MockSettings as *mut std::ffi::c_void,
+            )
+        };
+        assert_eq!(err_res, Err(E_NOINTERFACE_I32));
+        assert_eq!(mock_no_iface.set_enabled_arg, None);
+        assert_eq!(mock_no_iface.ref_count, 0);
+
+        // 3. ヌルポインタ安全チェック
+        let null_res = unsafe { set_are_browser_accelerator_keys_disabled_raw(std::ptr::null_mut()) };
+        assert!(null_res.is_err());
     }
 }

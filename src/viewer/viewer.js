@@ -60,10 +60,11 @@ import {
   toggleMetadataOverlay,
   updateMetadataOverlay
 } from './viewer-ui.js';
-import { debounce, blockDevtoolsShortcuts, getStreamUrl, applyGlowEffect, isVideoFile, isAudioFile, getAudioCoverUrl, AUDIO_PLACEHOLDER_URL, formatDurationSeconds } from '../common/utils.js';
+import { debounce, getStreamUrl, applyGlowEffect, isVideoFile, isAudioFile, getAudioCoverUrl, AUDIO_PLACEHOLDER_URL, formatDurationSeconds } from '../common/utils.js';
+import { installBrowserShortcutBlocker } from '../common/browser-shortcuts.js';
 import { isSameOrSubdirectory, replaceDirectoryPrefix } from '../common/path-utils.js';
 
-blockDevtoolsShortcuts();
+installBrowserShortcutBlocker();
 
 /**
  * ビューアー全体のテーマを適用します。
