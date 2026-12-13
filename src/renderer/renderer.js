@@ -15,7 +15,8 @@
 import { appState, SmartFolderStore } from './renderer-state.js';
 import { UIManager, uiManager, formatSize, formatBytesHuman, formatDate, ICON_SVGS, COLORS, createFavoriteEditorUI } from './renderer-ui.js';
 import { ThumbnailQueueManager, thumbnailWorkerPool, evictThumbnailCache, cleanupContext, resetThumbnailPreloader } from './renderer-thumbnails.js';
-import { debounce, blockDevtoolsShortcuts, getStreamUrl } from '../common/utils.js';
+import { debounce, getStreamUrl } from '../common/utils.js';
+import { installBrowserShortcutBlocker } from '../common/browser-shortcuts.js';
 import { validateFilename, getParentDirectory, isSameOrSubdirectory, replaceDirectoryPrefix } from '../common/path-utils.js';
 import { extractMetadataFields, highlightSearchTerms, buildInspectorSections, createSearchTermsRegex } from '../common/metadata-format.js';
 import { resolvePathDisplay } from './favorite-icons.js';
@@ -163,8 +164,8 @@ export {
   _internalScheduleRefresh
 };
 
-// 開発者ツールショートカット (F12, Ctrl+Shift+I 等) の無効化
-blockDevtoolsShortcuts();
+// 不要なブラウザ組み込みショートカット（F3, F7, F12, Ctrl+P/R/G 等）の無効化
+installBrowserShortcutBlocker();
 
 // レンダリング制御およびUI更新ディレイの定数定義
 const CONFIG = {

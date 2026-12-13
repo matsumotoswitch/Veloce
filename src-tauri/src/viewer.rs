@@ -54,7 +54,7 @@ pub fn spawn_viewer_pool_once(app: &tauri::AppHandle, state: &AppState) -> bool 
         if app_handle_for_pool.get_window("viewer_pool_0").is_some() {
             return;
         }
-        let _ = tauri::WindowBuilder::new(
+        if let Ok(win) = tauri::WindowBuilder::new(
             &app_handle_for_pool,
             "viewer_pool_0",
             tauri::WindowUrl::App("viewer.html".into()),
@@ -64,7 +64,10 @@ pub fn spawn_viewer_pool_once(app: &tauri::AppHandle, state: &AppState) -> bool 
         .visible(false)
         .decorations(false)
         .min_inner_size(300.0, 300.0)
-        .build();
+        .build()
+        {
+            crate::disable_webview2_browser_accelerator_keys(&win);
+        }
     });
     true
 }
@@ -360,7 +363,7 @@ pub async fn open_viewer(
 
     let data_dir = get_veloce_data_dir().unwrap_or_default();
 
-    tauri::WindowBuilder::new(
+    let viewer_win = tauri::WindowBuilder::new(
         &app,
         label.clone(),
         tauri::WindowUrl::App(format!("/viewer.html?index={}", resolved_index).into()),
@@ -374,6 +377,7 @@ pub async fn open_viewer(
     .visible(false)
     .build()
     .map_err(|e| e.to_string())?;
+    crate::disable_webview2_browser_accelerator_keys(&viewer_win);
 
     // Windows 8.1 前面化ハック: 生成直後のウィンドウがタスクバーの後ろに潜り込まないよう
     // 50ms 遅延後に SetWindowPos(HWND_TOPMOST) → SetForegroundWindow を呼び出す。
