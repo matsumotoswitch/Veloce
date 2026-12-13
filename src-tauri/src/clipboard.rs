@@ -3,16 +3,19 @@
 //! メイン画面および独立ビューアからの `Ctrl+C`（`copy_image_to_clipboard`）において、
 //! 対象画像に NovelAI メタデータ（PNG `tEXt`/`zTXt`/`iTXt`、JPEG COM、EXIF `UserComment`、
 //! XMP、WebP EXIF、Stealth PNGInfo、Photoshop 8BIM/IPTC 等）が含まれる場合に、
-//! メモリ上で `tEXt` チャンク入りの PNG バイト列を生成して Windows クリップボードへ設定する。
+//! メモリ上で `tEXt`/`iTXt` チャンク入りの PNG バイト列を生成して Windows クリップボードへ設定する。
 //!
 //! ## 設計上の責務
 //! - 元ファイルは読み取り専用で扱い、一切変更せず一時ファイルも作成しない。
 //! - 直接取得できた `Comment` JSON はパースによる再シリアライズを行わず、元のバイト列をそのまま
-//!   PNG `tEXt` チャンクへ格納する（`request_type` 等のフィールド欠落やキー順変化を防止）。
+//!   PNG テキストチャンク（ASCII は `tEXt`、非 ASCII バイトを含む場合は非圧縮 UTF-8 `iTXt`）へ
+//!   格納する（`request_type` 等のフィールド欠落やキー順変化を防止）。
+//! - `Title` / `Description` / `Software` / `Source` / `Generation time` 等のテキストチャンクは、
+//!   Latin-1 で表せる場合は `tEXt`、日本語等の非 Latin-1 文字を含む場合は非圧縮 UTF-8 `iTXt` で書き込む。
 //! - Photoshop 8BIM Slices や IPTC 等、生 JSON を直接持たない NAI 画像は既存メタデータ抽出結果から
 //!   最小限の Comment JSON を再構成する（再構成不能な場合はエラーにせずピクセルのみコピーへフォールバック）。
 //! - Windows クリップボードへは単一の `OpenClipboard` / `EmptyClipboard` セッション内で、
-//!   登録形式 `"PNG"`（`tEXt` 入り PNG バイト列）と `CF_DIBV5`（従来互換のピクセル形式）の両方を
+//!   登録形式 `"PNG"`（メタデータチャンク入り PNG バイト列）と `CF_DIBV5`（従来互換のピクセル形式）の両方を
 //!   設定する。`CF_HDROP` は設定しない。
 //! - NAI メタデータを持たない通常画像は従来の `arboard` 経路（ピクセルのみコピー）をそのまま維持する。
 
@@ -22,33 +25,33 @@ use std::path::Path;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{DynamicImage, ExtendedColorType, ImageEncoder, RgbaImage};
 
-/// クリップボード用 PNG の `tEXt` チャンクへ埋め込む NovelAI メタデータ。
+/// クリップボード用 PNG の `tEXt`/`iTXt` チャンクへ埋め込む NovelAI メタデータ。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NaiClipboardMetadata {
-    /// `tEXt` キーワード `Title` へ書き込むタイトル（元画像にある場合のみ保持）。
+    /// キーワード `Title` へ書き込むタイトル（元画像にある場合のみ保持）。
     pub(crate) title: Option<String>,
-    /// `tEXt` キーワード `Description` へ書き込むプロンプト文字列
+    /// キーワード `Description` へ書き込むプロンプト文字列
     /// （元画像の `Description` を優先保持し、未設定時は `Comment` JSON の `prompt` から補完）。
     pub(crate) description: Option<String>,
-    /// `tEXt` キーワード `Source` へ書き込むモデル名（取得できた場合のみ）。
+    /// キーワード `Source` へ書き込むモデル名（取得できた場合のみ）。
     pub(crate) source: Option<String>,
-    /// `tEXt` キーワード `Generation_time` へ書き込む生成時刻（元画像にある場合のみ保持）。
-    pub(crate) generation_time: Option<String>,
-    /// `tEXt` キーワード `Comment` へ書き込む JSON バイト列（直接取得時は元バイト列をそのまま保持）。
+    /// 生成時刻の `(キーワード表記, 値)`（元画像が `Generation time` または `Generation_time` の表記をそのまま保持）。
+    pub(crate) generation_time: Option<(String, String)>,
+    /// キーワード `Comment` へ書き込む JSON バイト列（直接取得時は元バイト列をそのまま保持）。
     pub(crate) comment_json: Vec<u8>,
 }
 
-/// 元画像のコンテナ外側（PNG `tEXt` / EXIF 等）から得られた補助メタデータ群。
+/// 元画像のコンテナ外側（PNG テキストチャンク / EXIF 等）から得られた補助メタデータ群。
 #[derive(Debug, Default, Clone, Copy)]
 struct OuterNaiHints<'a> {
     title: Option<&'a str>,
     description: Option<&'a str>,
     software: Option<&'a str>,
     source: Option<&'a str>,
-    generation_time: Option<&'a str>,
+    generation_time: Option<(&'a str, &'a str)>,
 }
 
-/// PNG `tEXt` チャンクへ安全に格納できる非空文字列として元値をそのまま保持する（NUL のみ除去）。
+/// PNG テキストチャンクへ安全に格納できる非空文字列として元値をそのまま保持する（NUL のみ除去）。
 fn preserve_optional_text(raw: Option<&str>) -> Option<String> {
     let cleaned = raw?.replace('\0', "");
     if cleaned.is_empty() {
@@ -56,6 +59,14 @@ fn preserve_optional_text(raw: Option<&str>) -> Option<String> {
     } else {
         Some(cleaned)
     }
+}
+
+/// `(キーワード, 値)` ペアの値を NUL 除去のうえ非空で保持する。
+fn preserve_optional_kv(raw: Option<(&str, &str)>) -> Option<(String, String)> {
+    let (key, val) = raw?;
+    let cleaned_key = preserve_optional_text(Some(key))?;
+    let cleaned_val = preserve_optional_text(Some(val))?;
+    Some((cleaned_key, cleaned_val))
 }
 
 /// クリップボード PNG の `Description` 値を解決する。
@@ -282,8 +293,14 @@ fn try_extract_raw_nai_json(
                             .and_then(|v| v.as_str())
                             .or(hints.description);
                         let wrap_gen_time = obj
-                            .get("Generation_time")
+                            .get("Generation time")
                             .and_then(|v| v.as_str())
+                            .map(|s| ("Generation time", s))
+                            .or_else(|| {
+                                obj.get("Generation_time")
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| ("Generation_time", s))
+                            })
                             .or(hints.generation_time);
                         let hint_nai = wrap_sw.map_or(false, contains_novelai_ascii)
                             || wrap_src.map_or(false, contains_novelai_ascii);
@@ -295,7 +312,7 @@ fn try_extract_raw_nai_json(
                                 title: preserve_optional_text(wrap_title),
                                 description,
                                 source,
-                                generation_time: preserve_optional_text(wrap_gen_time),
+                                generation_time: preserve_optional_kv(wrap_gen_time),
                                 comment_json: inner_trimmed.as_bytes().to_vec(),
                             });
                         }
@@ -321,7 +338,7 @@ fn try_extract_raw_nai_json(
                                     title: preserve_optional_text(hints.title),
                                     description,
                                     source,
-                                    generation_time: preserve_optional_text(hints.generation_time),
+                                    generation_time: preserve_optional_kv(hints.generation_time),
                                     comment_json: inner_raw.as_bytes().to_vec(),
                                 });
                             }
@@ -340,7 +357,7 @@ fn try_extract_raw_nai_json(
                     title: preserve_optional_text(hints.title),
                     description,
                     source,
-                    generation_time: preserve_optional_text(hints.generation_time),
+                    generation_time: preserve_optional_kv(hints.generation_time),
                     comment_json: raw_obj_str.as_bytes().to_vec(),
                 });
             }
@@ -452,7 +469,14 @@ pub(crate) fn extract_nai_clipboard_metadata(
             .get("Description")
             .or_else(|| chunks.get("ImageDescription"))
             .map(|s| s.as_str());
-        let outer_generation_time = chunks.get("Generation_time").map(|s| s.as_str());
+        let outer_generation_time = chunks
+            .get("Generation time")
+            .map(|s| ("Generation time", s.as_str()))
+            .or_else(|| {
+                chunks
+                    .get("Generation_time")
+                    .map(|s| ("Generation_time", s.as_str()))
+            });
         let png_hints = OuterNaiHints {
             title: outer_title,
             description: outer_desc,
@@ -495,7 +519,7 @@ pub(crate) fn extract_nai_clipboard_metadata(
                         title: preserve_optional_text(outer_title),
                         description: preserve_optional_text(Some(desc)),
                         source,
-                        generation_time: preserve_optional_text(outer_generation_time),
+                        generation_time: preserve_optional_kv(outer_generation_time),
                         comment_json,
                     });
                 }
@@ -646,6 +670,18 @@ pub(crate) fn extract_nai_clipboard_metadata(
     None
 }
 
+/// 文字列が ISO-8859-1 (Latin-1) で表現可能かを判定し、
+/// 表現可能な場合は 1文字=1バイト の Latin-1 バイト列を返す。
+fn encode_latin1_if_possible(s: &str) -> Option<Vec<u8>> {
+    if s.is_ascii() {
+        return Some(s.as_bytes().to_vec());
+    }
+    if s.chars().all(|c| (c as u32) <= 0xFF) {
+        return Some(s.chars().map(|c| c as u8).collect());
+    }
+    None
+}
+
 /// PNG の `tEXt` チャンク（4byte 長 + `"tEXt"` + `keyword\0value` + IEEE CRC-32）を追記する。
 fn append_png_text_chunk(out: &mut Vec<u8>, keyword: &str, value: &[u8]) {
     let kw = keyword.as_bytes();
@@ -664,10 +700,64 @@ fn append_png_text_chunk(out: &mut Vec<u8>, keyword: &str, value: &[u8]) {
     out.extend_from_slice(&crc.sum().to_be_bytes());
 }
 
-/// デコード済み画像と NovelAI メタデータから、メモリ上で `tEXt` チャンク入り PNG バイト列を生成する。
+/// PNG の非圧縮 UTF-8 `iTXt` チャンク（言語タグ・翻訳キーワード空）を追記する。
+/// チャンクデータ構造: `keyword\0` + `comp_flag(0)` + `comp_method(0)` + `\0` + `\0` + `utf8_value`
+fn append_png_itxt_chunk(out: &mut Vec<u8>, keyword: &str, utf8_value: &[u8]) {
+    const ITXT_EMPTY_META: [u8; 5] = [0, 0, 0, 0, 0];
+    let kw = keyword.as_bytes();
+    let data_len = kw.len() + ITXT_EMPTY_META.len() + utf8_value.len();
+    out.extend_from_slice(&(data_len as u32).to_be_bytes());
+    out.extend_from_slice(b"iTXt");
+    out.extend_from_slice(kw);
+    out.extend_from_slice(&ITXT_EMPTY_META);
+    out.extend_from_slice(utf8_value);
+
+    let mut crc = flate2::Crc::new();
+    crc.update(b"iTXt");
+    crc.update(kw);
+    crc.update(&ITXT_EMPTY_META);
+    crc.update(utf8_value);
+    out.extend_from_slice(&crc.sum().to_be_bytes());
+}
+
+/// テキスト値を PNG テキストチャンクとして追記する。
+/// Latin-1 で表せる場合は `tEXt`（Latin-1）、表せない文字（日本語等）を含む場合は非圧縮 UTF-8 `iTXt` で書き込む。
+fn append_png_text_or_itxt(out: &mut Vec<u8>, keyword: &str, value: &str) {
+    if keyword.is_empty()
+        || keyword.as_bytes().contains(&0)
+        || value.is_empty()
+        || value.as_bytes().contains(&0)
+    {
+        return;
+    }
+    if let Some(latin1) = encode_latin1_if_possible(value) {
+        append_png_text_chunk(out, keyword, &latin1);
+    } else {
+        append_png_itxt_chunk(out, keyword, value.as_bytes());
+    }
+}
+
+/// 生バイト列（`Comment` JSON 等）を再シリアライズせずに PNG テキストチャンクとして追記する。
+/// ASCII のみであれば `tEXt`、非 ASCII バイトを含む場合は UTF-8 `iTXt`（元バイト列そのまま）で書き込む。
+fn append_png_raw_bytes_chunk(out: &mut Vec<u8>, keyword: &str, raw_bytes: &[u8]) {
+    if keyword.is_empty()
+        || keyword.as_bytes().contains(&0)
+        || raw_bytes.is_empty()
+        || raw_bytes.contains(&0)
+    {
+        return;
+    }
+    if raw_bytes.is_ascii() {
+        append_png_text_chunk(out, keyword, raw_bytes);
+    } else {
+        append_png_itxt_chunk(out, keyword, raw_bytes);
+    }
+}
+
+/// デコード済み画像と NovelAI メタデータから、メモリ上で `tEXt`/`iTXt` チャンク入り PNG バイト列を生成する。
 /// アルファチャンネルを持つ元画像は RGBA8（Stealth 情報を含むアルファ値を保持）、
 /// 不透明画像（JPEG 等）は RGB8 として高速にエンコードし、IHDR 直後に
-/// `Title` / `Description` / `Software` / `Source` / `Generation_time` / `Comment` を挿入する。
+/// `Title` / `Description` / `Software` / `Source` / `Generation time` / `Comment` を挿入する。
 pub(crate) fn encode_png_with_nai_metadata(
     img: &DynamicImage,
     rgba: &RgbaImage,
@@ -699,40 +789,35 @@ pub(crate) fn encode_png_with_nai_metadata(
         return Err("Generated PNG IHDR length exceeds buffer".to_string());
     }
 
-    let extra_cap = 64
+    let extra_cap = 96
         + meta.comment_json.len()
-        + meta.title.as_ref().map_or(0, |s| s.len() + 24)
-        + meta.description.as_ref().map_or(0, |s| s.len() + 24)
-        + meta.source.as_ref().map_or(0, |s| s.len() + 24)
-        + meta.generation_time.as_ref().map_or(0, |s| s.len() + 32);
+        + meta.title.as_ref().map_or(0, |s| s.len() + 32)
+        + meta.description.as_ref().map_or(0, |s| s.len() + 32)
+        + meta.source.as_ref().map_or(0, |s| s.len() + 32)
+        + meta
+            .generation_time
+            .as_ref()
+            .map_or(0, |(k, v)| k.len() + v.len() + 32);
     let mut out = Vec::with_capacity(base_png.len() + extra_cap);
 
     // 1. PNG シグネチャ + IHDR
     out.extend_from_slice(&base_png[..ihdr_end]);
 
-    // 2. NovelAI tEXt チャンク群（NAI 生成 PNG と同一順序: Title / Description / Software / Source / Generation_time / Comment）
+    // 2. NovelAI テキストチャンク群（NAI 生成 PNG と同一順序: Title / Description / Software / Source / Generation time / Comment）
     if let Some(ref title) = meta.title {
-        if !title.is_empty() && !title.as_bytes().contains(&0) {
-            append_png_text_chunk(&mut out, "Title", title.as_bytes());
-        }
+        append_png_text_or_itxt(&mut out, "Title", title);
     }
     if let Some(ref desc) = meta.description {
-        if !desc.is_empty() && !desc.as_bytes().contains(&0) {
-            append_png_text_chunk(&mut out, "Description", desc.as_bytes());
-        }
+        append_png_text_or_itxt(&mut out, "Description", desc);
     }
-    append_png_text_chunk(&mut out, "Software", b"NovelAI");
+    append_png_text_or_itxt(&mut out, "Software", "NovelAI");
     if let Some(ref src) = meta.source {
-        if !src.is_empty() && !src.as_bytes().contains(&0) {
-            append_png_text_chunk(&mut out, "Source", src.as_bytes());
-        }
+        append_png_text_or_itxt(&mut out, "Source", src);
     }
-    if let Some(ref gen_time) = meta.generation_time {
-        if !gen_time.is_empty() && !gen_time.as_bytes().contains(&0) {
-            append_png_text_chunk(&mut out, "Generation_time", gen_time.as_bytes());
-        }
+    if let Some((ref gen_key, ref gen_time)) = meta.generation_time {
+        append_png_text_or_itxt(&mut out, gen_key, gen_time);
     }
-    append_png_text_chunk(&mut out, "Comment", &meta.comment_json);
+    append_png_raw_bytes_chunk(&mut out, "Comment", &meta.comment_json);
 
     // 3. 残りのチャンク（IDAT..IEND）
     out.extend_from_slice(&base_png[ihdr_end..]);
@@ -990,8 +1075,11 @@ mod tests {
         seg
     }
 
-    /// PNG バイト列からすべての `tEXt` チャンクを順序付きで取り出し、CRC も厳密検証するヘルパー。
-    fn parse_and_verify_png_text_chunks(png_bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
+    /// PNG バイト列からすべての `tEXt` / `iTXt` チャンクを順序・種別付きで取り出し、
+    /// CRC および `iTXt` ヘッダ（非圧縮・空言語タグ・空翻訳キーワード）を厳密検証するヘルパー。
+    fn parse_and_verify_png_text_chunks_with_kind(
+        png_bytes: &[u8],
+    ) -> Vec<(&'static str, String, Vec<u8>)> {
         assert!(png_bytes.len() >= 8);
         assert_eq!(&png_bytes[0..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
         let mut offset = 8usize;
@@ -1019,7 +1107,26 @@ mod tests {
                 let nul = data.iter().position(|&b| b == 0).unwrap();
                 let kw = String::from_utf8(data[..nul].to_vec()).unwrap();
                 let val = data[nul + 1..].to_vec();
-                chunks.push((kw, val));
+                chunks.push(("tEXt", kw, val));
+            } else if chunk_type == b"iTXt" {
+                let nul = data.iter().position(|&b| b == 0).unwrap();
+                let kw = String::from_utf8(data[..nul].to_vec()).unwrap();
+                let rest = &data[nul + 1..];
+                assert!(rest.len() >= 4, "iTXt header too short");
+                assert_eq!(rest[0], 0, "iTXt compression flag must be 0 (uncompressed)");
+                assert_eq!(rest[1], 0, "iTXt compression method must be 0");
+                let lang_end = rest[2..].iter().position(|&b| b == 0).unwrap();
+                assert_eq!(lang_end, 0, "iTXt language tag must be empty");
+                let trans_start = 2 + lang_end + 1;
+                let trans_end = rest[trans_start..].iter().position(|&b| b == 0).unwrap();
+                assert_eq!(trans_end, 0, "iTXt translated keyword must be empty");
+                let text_start = trans_start + trans_end + 1;
+                let val = rest[text_start..].to_vec();
+                assert!(
+                    std::str::from_utf8(&val).is_ok(),
+                    "iTXt text payload must be valid UTF-8"
+                );
+                chunks.push(("iTXt", kw, val));
             }
             if chunk_type == b"IEND" {
                 break;
@@ -1027,6 +1134,14 @@ mod tests {
             offset += 12 + len;
         }
         chunks
+    }
+
+    /// PNG バイト列からすべての `tEXt` / `iTXt` チャンクを順序付きで取り出し、CRC も厳密検証するヘルパー。
+    fn parse_and_verify_png_text_chunks(png_bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
+        parse_and_verify_png_text_chunks_with_kind(png_bytes)
+            .into_iter()
+            .map(|(_, k, v)| (k, v))
+            .collect()
     }
 
     #[test]
@@ -1065,15 +1180,15 @@ mod tests {
         let decoded = image::load_from_memory_with_format(&png_bytes, ImageFormat::Png).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (24, 16));
 
-        // 2. tEXt チャンクの内容と CRC が完全一致すること
-        let text_chunks = parse_and_verify_png_text_chunks(&png_bytes);
+        // 2. チャンク種別・内容・CRC が完全一致すること（日本語を含む Description / Comment は iTXt）
+        let text_chunks = parse_and_verify_png_text_chunks_with_kind(&png_bytes);
         assert_eq!(
             text_chunks,
             vec![
-                ("Description".to_string(), "1girl, 日本語テスト, best quality".as_bytes().to_vec()),
-                ("Software".to_string(), b"NovelAI".to_vec()),
-                ("Source".to_string(), b"NovelAI Diffusion V4.5 Full".to_vec()),
-                ("Comment".to_string(), raw_json.as_bytes().to_vec()),
+                ("iTXt", "Description".to_string(), "1girl, 日本語テスト, best quality".as_bytes().to_vec()),
+                ("tEXt", "Software".to_string(), b"NovelAI".to_vec()),
+                ("tEXt", "Source".to_string(), b"NovelAI Diffusion V4.5 Full".to_vec()),
+                ("iTXt", "Comment".to_string(), raw_json.as_bytes().to_vec()),
             ]
         );
 
@@ -1178,7 +1293,7 @@ mod tests {
             title: Some(original_title.to_string()),
             description: Some(original_desc.to_string()),
             source: Some(original_source.to_string()),
-            generation_time: Some(original_gen_time.to_string()),
+            generation_time: Some(("Generation_time".to_string(), original_gen_time.to_string())),
             comment_json: raw_json.as_bytes().to_vec(),
         };
         let seed_png_bytes = encode_png_with_nai_metadata(&dyn_rgba, &rgba_img, &seed_meta).unwrap();
@@ -1197,7 +1312,10 @@ mod tests {
             "元画像の Description tEXt が Comment.prompt で上書きされずそのまま保持されること"
         );
         assert_eq!(extracted.source.as_deref(), Some(original_source));
-        assert_eq!(extracted.generation_time.as_deref(), Some(original_gen_time));
+        assert_eq!(
+            extracted.generation_time,
+            Some(("Generation_time".to_string(), original_gen_time.to_string()))
+        );
         assert_eq!(
             extracted.comment_json,
             raw_json.as_bytes(),
@@ -1220,6 +1338,135 @@ mod tests {
                 ("Comment".to_string(), raw_json.as_bytes().to_vec()),
             ]
         );
+    }
+
+    #[test]
+    fn test_japanese_itxt_description_and_generation_time_space_preserved_as_utf8_itxt() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let src_png_path = temp_dir.path().join("nai_japanese_itxt.png");
+        let out_png_path = temp_dir.path().join("nai_japanese_itxt_out.png");
+
+        // 実際の NAI 生成 PNG と同じく、日本語 Description は iTXt (UTF-8)、
+        // Comment JSON は \uXXXX エスケープ済み ASCII tEXt、生成時刻は "Generation time"（スペース表記）
+        let jp_title = "AI生成画像";
+        let jp_desc = "1girl, 桜の花びら, 青空, best quality";
+        let source_name = "NovelAI Diffusion V4.5 Full 4BDE2A90";
+        let gen_time = "2026-12-12 17:00:00";
+        let raw_ascii_comment = r#"{"prompt": "1girl, \u685c\u306e\u82b1\u3073\u3089, \u9752\u7a7a, best quality", "steps": 28, "scale": 5.0, "seed": 123456, "request_type": "PromptGenerateRequest"}"#;
+
+        let rgba_img = RgbaImage::from_fn(10, 8, |x, y| Rgba([(x * 20) as u8, (y * 25) as u8, 200, 255]));
+        let mut base_png = Vec::new();
+        DynamicImage::ImageRgba8(rgba_img)
+            .write_to(&mut Cursor::new(&mut base_png), ImageFormat::Png)
+            .unwrap();
+        let ihdr_end = 33usize;
+        let mut src_png_bytes = Vec::new();
+        src_png_bytes.extend_from_slice(&base_png[..ihdr_end]);
+        append_png_itxt_chunk(&mut src_png_bytes, "Title", jp_title.as_bytes());
+        append_png_itxt_chunk(&mut src_png_bytes, "Description", jp_desc.as_bytes());
+        append_png_text_chunk(&mut src_png_bytes, "Software", b"NovelAI");
+        append_png_text_chunk(&mut src_png_bytes, "Source", source_name.as_bytes());
+        append_png_text_chunk(&mut src_png_bytes, "Generation time", gen_time.as_bytes());
+        append_png_text_chunk(&mut src_png_bytes, "Comment", raw_ascii_comment.as_bytes());
+        src_png_bytes.extend_from_slice(&base_png[ihdr_end..]);
+        std::fs::write(&src_png_path, &src_png_bytes).unwrap();
+
+        let src_str = src_png_path.to_str().unwrap();
+        let decoded_in = decode_image_for_clipboard(src_str).unwrap();
+        let decoded_rgba = decoded_in.to_rgba8();
+        let extracted = extract_nai_clipboard_metadata(src_str, 10, 8)
+            .expect("日本語 iTXt Description を持つ NAI PNG が抽出されること");
+
+        assert_eq!(extracted.title.as_deref(), Some(jp_title));
+        assert_eq!(extracted.description.as_deref(), Some(jp_desc));
+        assert_eq!(extracted.source.as_deref(), Some(source_name));
+        assert_eq!(
+            extracted.generation_time,
+            Some(("Generation time".to_string(), gen_time.to_string())),
+            "Generation time（スペース表記）がそのまま保持されること"
+        );
+        assert_eq!(extracted.comment_json, raw_ascii_comment.as_bytes());
+
+        let out_png = encode_png_with_nai_metadata(&decoded_in, &decoded_rgba, &extracted).unwrap();
+        let chunks = parse_and_verify_png_text_chunks_with_kind(&out_png);
+        assert_eq!(
+            chunks,
+            vec![
+                ("iTXt", "Title".to_string(), jp_title.as_bytes().to_vec()),
+                ("iTXt", "Description".to_string(), jp_desc.as_bytes().to_vec()),
+                ("tEXt", "Software".to_string(), b"NovelAI".to_vec()),
+                ("tEXt", "Source".to_string(), source_name.as_bytes().to_vec()),
+                ("tEXt", "Generation time".to_string(), gen_time.as_bytes().to_vec()),
+                ("tEXt", "Comment".to_string(), raw_ascii_comment.as_bytes().to_vec()),
+            ]
+        );
+
+        // 生成 PNG をパーサで読み戻し、UTF-8 日本語が文字化けせず復元されること
+        std::fs::write(&out_png_path, &out_png).unwrap();
+        let (parsed_chunks, parsed_types, w, h, _) =
+            crate::metadata::parse_png_chunks_with_dimensions_and_types(out_png_path.to_str().unwrap());
+        assert_eq!((w, h), (10, 8));
+        assert_eq!(parsed_chunks.get("Title").map(|s| s.as_str()), Some(jp_title));
+        assert_eq!(parsed_types.get("Title"), Some(&"iTXt"));
+        assert_eq!(parsed_chunks.get("Description").map(|s| s.as_str()), Some(jp_desc));
+        assert_eq!(parsed_types.get("Description"), Some(&"iTXt"));
+        assert_eq!(parsed_chunks.get("Generation time").map(|s| s.as_str()), Some(gen_time));
+        assert_eq!(parsed_types.get("Generation time"), Some(&"tEXt"));
+        assert_eq!(parsed_chunks.get("Comment").map(|s| s.as_str()), Some(raw_ascii_comment));
+        assert_eq!(parsed_types.get("Comment"), Some(&"tEXt"));
+    }
+
+    #[test]
+    fn test_ascii_only_description_written_as_text_chunk_and_readable() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let src_png_path = temp_dir.path().join("nai_ascii_text.png");
+        let out_png_path = temp_dir.path().join("nai_ascii_text_out.png");
+
+        let title = "AI generated image";
+        let ascii_desc = "1girl, silver hair, starry night, masterpiece";
+        let source_name = "NovelAI Diffusion V4.5 Full 4BDE2A90";
+        let gen_time = "2026-12-12 17:05:00";
+        let raw_comment = r#"{"prompt": "1girl, silver hair, starry night, masterpiece", "uc": "lowres", "steps": 28, "scale": 5.0, "request_type": "PromptGenerateRequest"}"#;
+
+        let rgba_img = RgbaImage::from_fn(8, 8, |x, y| Rgba([(x * 16) as u8, (y * 16) as u8, 100, 255]));
+        let dyn_rgba = DynamicImage::ImageRgba8(rgba_img.clone());
+        let seed_meta = NaiClipboardMetadata {
+            title: Some(title.to_string()),
+            description: Some(ascii_desc.to_string()),
+            source: Some(source_name.to_string()),
+            generation_time: Some(("Generation time".to_string(), gen_time.to_string())),
+            comment_json: raw_comment.as_bytes().to_vec(),
+        };
+        let seed_png_bytes = encode_png_with_nai_metadata(&dyn_rgba, &rgba_img, &seed_meta).unwrap();
+        std::fs::write(&src_png_path, &seed_png_bytes).unwrap();
+
+        let src_str = src_png_path.to_str().unwrap();
+        let decoded_in = decode_image_for_clipboard(src_str).unwrap();
+        let decoded_rgba = decoded_in.to_rgba8();
+        let extracted = extract_nai_clipboard_metadata(src_str, 8, 8)
+            .expect("ASCII Description の NAI PNG が抽出されること");
+
+        let out_png = encode_png_with_nai_metadata(&decoded_in, &decoded_rgba, &extracted).unwrap();
+        let chunks = parse_and_verify_png_text_chunks_with_kind(&out_png);
+        assert_eq!(
+            chunks,
+            vec![
+                ("tEXt", "Title".to_string(), title.as_bytes().to_vec()),
+                ("tEXt", "Description".to_string(), ascii_desc.as_bytes().to_vec()),
+                ("tEXt", "Software".to_string(), b"NovelAI".to_vec()),
+                ("tEXt", "Source".to_string(), source_name.as_bytes().to_vec()),
+                ("tEXt", "Generation time".to_string(), gen_time.as_bytes().to_vec()),
+                ("tEXt", "Comment".to_string(), raw_comment.as_bytes().to_vec()),
+            ]
+        );
+
+        std::fs::write(&out_png_path, &out_png).unwrap();
+        let (parsed_chunks, parsed_types, _, _, _) =
+            crate::metadata::parse_png_chunks_with_dimensions_and_types(out_png_path.to_str().unwrap());
+        assert_eq!(parsed_chunks.get("Description").map(|s| s.as_str()), Some(ascii_desc));
+        assert_eq!(parsed_types.get("Description"), Some(&"tEXt"));
+        assert_eq!(parsed_chunks.get("Generation time").map(|s| s.as_str()), Some(gen_time));
+        assert_eq!(parsed_chunks.get("Comment").map(|s| s.as_str()), Some(raw_comment));
     }
 
     #[test]
