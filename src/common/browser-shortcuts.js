@@ -15,7 +15,7 @@
  *   stopPropagation は行わないことで独立ビューア側の画像ズーム（handleWheel）を阻害しない。
  */
 
-/** 常に抑止するブラウザ専用ハードウェアキー／UI キー */
+/** 常に抑止するブラウザ専用ハードウェアキー／UI キー（ContextMenu キーは許可） */
 const BLOCKED_BROWSER_KEYS = new Set([
   'BrowserBack',
   'BrowserForward',
@@ -23,8 +23,7 @@ const BLOCKED_BROWSER_KEYS = new Set([
   'BrowserHome',
   'BrowserSearch',
   'BrowserFavorites',
-  'BrowserStop',
-  'ContextMenu'
+  'BrowserStop'
 ]);
 
 /** Ctrl（または Meta）単独・Ctrl+Shift で抑止するブラウザ機能キー（小文字） */
@@ -125,12 +124,12 @@ export function shouldBlockBrowserShortcut(e) {
   const alt = !!e.altKey;
   const shift = !!e.shiftKey;
 
-  // 1. ブラウザ専用ハードウェアキー・コンテキストメニューキー
+  // 1. ブラウザ専用ハードウェアキー
   if (BLOCKED_BROWSER_KEYS.has(key) || BLOCKED_BROWSER_KEYS.has(code)) {
     return true;
   }
 
-  // 2. ファンクションキー（F1/F2/単独F5/F11 および OS 終了の Alt+F4 は除外）
+  // 2. ファンクションキー（F1/F2/単独F5/F11/Shift+F10 および OS 終了の Alt+F4 は除外）
   if (
     key === 'F3' || code === 'F3' ||
     key === 'F6' || code === 'F6' ||
@@ -144,7 +143,11 @@ export function shouldBlockBrowserShortcut(e) {
   if ((key === 'F4' || code === 'F4') && !alt) {
     return true;
   }
-  if ((key === 'F10' || code === 'F10') && !alt) {
+  if (key === 'F10' || code === 'F10') {
+    // Shift+F10 はコンテキストメニュー起動用として許可し、F10 単体や Alt+F10 等は抑止を維持する
+    if (shift && !ctrl && !alt && !e.metaKey) {
+      return false;
+    }
     return true;
   }
   // 単独 F5 は Veloce の最新情報更新として維持し、Ctrl+F5 / Shift+F5 のハードリロードのみ抑止
@@ -239,4 +242,18 @@ export function installBrowserShortcutBlocker(targetWindow = typeof window !== '
 
   installedDisposers.set(targetWindow, dispose);
   return dispose;
+}
+
+/**
+ * コンテキストメニューを起動するキーボード操作（ContextMenu キーまたは Shift+F10）かを判定する。
+ * @param {KeyboardEvent} e - 判定対象のキーイベント
+ * @returns {boolean} メニュー起動ショートカットである場合 true
+ */
+export function isContextMenuShortcutKey(e) {
+  if (!e || typeof e.key !== 'string') return false;
+  if (e.ctrlKey || e.metaKey || e.altKey) return false;
+  if (e.key === 'ContextMenu' || e.code === 'ContextMenu') {
+    return true;
+  }
+  return Boolean(e.shiftKey && (e.key === 'F10' || e.code === 'F10'));
 }

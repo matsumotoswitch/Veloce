@@ -6,7 +6,8 @@ import fs from 'fs';
 import path from 'path';
 import {
   shouldBlockBrowserShortcut,
-  installBrowserShortcutBlocker
+  installBrowserShortcutBlocker,
+  isContextMenuShortcutKey
 } from '../src/common/browser-shortcuts.js';
 
 describe('Browser Built-in Shortcut Blocker (src/common/browser-shortcuts.js)', () => {
@@ -44,7 +45,10 @@ describe('Browser Built-in Shortcut Blocker (src/common/browser-shortcuts.js)', 
       ['F8', { key: 'F8', code: 'F8' }],
       ['F9', { key: 'F9', code: 'F9' }],
       ['F10', { key: 'F10', code: 'F10' }],
-      ['Shift+F10', { key: 'F10', code: 'F10', shiftKey: true }],
+      ['Alt+F10', { key: 'F10', code: 'F10', altKey: true }],
+      ['Ctrl+F10', { key: 'F10', code: 'F10', ctrlKey: true }],
+      ['Ctrl+Shift+F10', { key: 'F10', code: 'F10', ctrlKey: true, shiftKey: true }],
+      ['Alt+Shift+F10', { key: 'F10', code: 'F10', altKey: true, shiftKey: true }],
       ['F12', { key: 'F12', code: 'F12' }],
       // Ctrl 系ブラウザ機能
       ['Ctrl+G', { key: 'g', code: 'KeyG', ctrlKey: true }],
@@ -88,8 +92,7 @@ describe('Browser Built-in Shortcut Blocker (src/common/browser-shortcuts.js)', 
       ['Alt+F', { key: 'f', code: 'KeyF', altKey: true }],
       ['BrowserBack', { key: 'BrowserBack', code: 'BrowserBack' }],
       ['BrowserForward', { key: 'BrowserForward', code: 'BrowserForward' }],
-      ['BrowserSearch', { key: 'BrowserSearch', code: 'BrowserSearch' }],
-      ['ContextMenu', { key: 'ContextMenu', code: 'ContextMenu' }]
+      ['BrowserSearch', { key: 'BrowserSearch', code: 'BrowserSearch' }]
     ];
 
     it.each(blockedCases)('should preventDefault and stopPropagation on %s', (_label, init) => {
@@ -111,20 +114,60 @@ describe('Browser Built-in Shortcut Blocker (src/common/browser-shortcuts.js)', 
       }
     });
 
-    it('should still block F3, F7, F12, Ctrl+P, Ctrl+G, Alt+Home while typing inside input/textarea', () => {
+    it('should allow ContextMenu key and Shift+F10 through capture blocker while keeping F10 and Alt+F10 blocked', () => {
+      const surface = document.getElementById('test-surface');
+      const allowedCases = [
+        ['ContextMenu', { key: 'ContextMenu', code: 'ContextMenu' }],
+        ['Shift+F10', { key: 'F10', code: 'F10', shiftKey: true }]
+      ];
+
+      for (const [label, init] of allowedCases) {
+        const bubbleSpy = vi.fn();
+        window.addEventListener('keydown', bubbleSpy);
+        try {
+          const event = new KeyboardEvent('keydown', { ...init, bubbles: true, cancelable: true });
+          expect(shouldBlockBrowserShortcut(event), `${label} should not be blocked`).toBe(false);
+          expect(isContextMenuShortcutKey(event), `${label} should be recognized as menu key`).toBe(true);
+          surface.dispatchEvent(event);
+
+          expect(event.defaultPrevented, `${label} should not call preventDefault`).toBe(false);
+          expect(bubbleSpy, `${label} should reach app bubble listeners`).toHaveBeenCalledTimes(1);
+        } finally {
+          window.removeEventListener('keydown', bubbleSpy);
+        }
+      }
+
+      for (const [label, init] of [
+        ['F10', { key: 'F10', code: 'F10' }],
+        ['Alt+F10', { key: 'F10', code: 'F10', altKey: true }]
+      ]) {
+        const event = new KeyboardEvent('keydown', { ...init, bubbles: true, cancelable: true });
+        expect(shouldBlockBrowserShortcut(event), `${label} must remain blocked`).toBe(true);
+        expect(isContextMenuShortcutKey(event), `${label} must not be treated as Shift+F10`).toBe(false);
+        surface.dispatchEvent(event);
+        expect(event.defaultPrevented, `${label} should be prevented`).toBe(true);
+      }
+    });
+
+    it('should allow ContextMenu and Shift+F10 inside input/textarea while still blocking F3, F7, F10, Alt+F10, F12, Ctrl+P, Ctrl+G, Alt+Home', () => {
       const input = document.getElementById('test-input');
       const textarea = document.getElementById('test-textarea');
       const targets = [input, textarea];
       const browserShortcuts = [
         { key: 'F3', code: 'F3' },
         { key: 'F7', code: 'F7' },
+        { key: 'F10', code: 'F10' },
+        { key: 'F10', code: 'F10', altKey: true },
         { key: 'F12', code: 'F12' },
-        { key: 'F10', code: 'F10', shiftKey: true },
         { key: 'g', code: 'KeyG', ctrlKey: true },
         { key: 'p', code: 'KeyP', ctrlKey: true },
         { key: 's', code: 'KeyS', ctrlKey: true },
         { key: 'r', code: 'KeyR', ctrlKey: true },
         { key: 'Home', code: 'Home', altKey: true }
+      ];
+      const editableMenuShortcuts = [
+        { key: 'ContextMenu', code: 'ContextMenu' },
+        { key: 'F10', code: 'F10', shiftKey: true }
       ];
 
       for (const el of targets) {
@@ -133,6 +176,11 @@ describe('Browser Built-in Shortcut Blocker (src/common/browser-shortcuts.js)', 
           const event = new KeyboardEvent('keydown', { ...init, bubbles: true, cancelable: true });
           el.dispatchEvent(event);
           expect(event.defaultPrevented, `${init.key} should be prevented in ${el.tagName}`).toBe(true);
+        }
+        for (const init of editableMenuShortcuts) {
+          const event = new KeyboardEvent('keydown', { ...init, bubbles: true, cancelable: true });
+          el.dispatchEvent(event);
+          expect(event.defaultPrevented, `${init.key} should be allowed in ${el.tagName}`).toBe(false);
         }
       }
     });

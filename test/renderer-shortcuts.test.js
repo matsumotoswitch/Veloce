@@ -894,4 +894,88 @@ describe('Renderer Global Shortcuts & Focus Management', () => {
       expect(uiManager.showToast).not.toHaveBeenCalled();
     });
   });
+
+  describe('Keyboard Context Menu (ContextMenu Key & Shift+F10)', () => {
+    afterEach(() => {
+      if (window.contextMenuManager) {
+        window.contextMenuManager.hide();
+      }
+    });
+
+    it('should open thumbnail context menu via ContextMenu key and Shift+F10 when files are selected', async () => {
+      appState.activeCenterPane = 'grid';
+      appState.selectedIndex = 0;
+      appState.selection = new Set([0]);
+      const thumb0 = document.querySelector('.thumbnail-item[data-index="0"]');
+      thumb0.getBoundingClientRect = vi.fn(() => ({
+        left: 40, top: 60, right: 160, bottom: 180, width: 120, height: 120
+      }));
+
+      // 1. ContextMenu キーで選択ファイルのアプリ側コンテキストメニューが開くこと
+      const menuKeyEvent = new window.KeyboardEvent('keydown', {
+        key: 'ContextMenu',
+        code: 'ContextMenu',
+        bubbles: true,
+        cancelable: true
+      });
+      await globalKeydownHandler(menuKeyEvent);
+
+      expect(menuKeyEvent.defaultPrevented).toBe(true);
+      expect(window.veloceAPI.getFilesByIndices).toHaveBeenCalledWith([0]);
+      const menuEl = document.getElementById('context-menu');
+      expect(menuEl.classList.contains('show')).toBe(true);
+      expect(window.contextMenuManager.activeContext.selectionSize).toBe(1);
+      expect(window.contextMenuManager.activeContext.selectedFilePaths).toEqual(['/path/to/0.jpg']);
+
+      // 直後にブラウザ合成 contextmenu イベントが続いてもメニューが閉じたり背景メニューに上書きされないこと
+      const syntheticCtx = new window.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 0, clientY: 0 });
+      document.getElementById('center-bottom').dispatchEvent(syntheticCtx);
+      expect(syntheticCtx.defaultPrevented).toBe(true);
+      expect(menuEl.classList.contains('show')).toBe(true);
+      expect(appState.selection.has(0)).toBe(true);
+
+      // 2. Shift+F10 で複数選択時のコンテキストメニューが開くこと
+      window.contextMenuManager.hide();
+      appState.selection = new Set([0, 1]);
+      appState.selectedIndex = 1;
+      const shiftF10Event = new window.KeyboardEvent('keydown', {
+        key: 'F10',
+        code: 'F10',
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true
+      });
+      await globalKeydownHandler(shiftF10Event);
+
+      expect(shiftF10Event.defaultPrevented).toBe(true);
+      expect(window.veloceAPI.getFilesByIndices).toHaveBeenCalledWith([0, 1]);
+      expect(menuEl.classList.contains('show')).toBe(true);
+      expect(window.contextMenuManager.activeContext.selectionSize).toBe(2);
+      expect(window.contextMenuManager.activeContext.selectedFilePaths).toEqual(['/path/to/0.jpg', '/path/to/1.jpg']);
+    });
+
+    it('should not block native text-editing context menu inside input/textarea on ContextMenu or Shift+F10', async () => {
+      const searchInput = document.getElementById('search-input');
+      searchInput.focus();
+      appState.selection = new Set([0]);
+      appState.selectedIndex = 0;
+
+      const keydownEvent = new window.KeyboardEvent('keydown', {
+        key: 'F10',
+        code: 'F10',
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true
+      });
+      Object.defineProperty(keydownEvent, 'target', { value: searchInput });
+      await globalKeydownHandler(keydownEvent);
+
+      expect(keydownEvent.defaultPrevented).toBe(false);
+      expect(document.getElementById('context-menu').classList.contains('show')).toBe(false);
+
+      const inputCtxEvent = new window.MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+      searchInput.dispatchEvent(inputCtxEvent);
+      expect(inputCtxEvent.defaultPrevented).toBe(false);
+    });
+  });
 });

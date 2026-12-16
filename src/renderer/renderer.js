@@ -16,7 +16,7 @@ import { appState, SmartFolderStore } from './renderer-state.js';
 import { UIManager, uiManager, formatSize, formatBytesHuman, formatDate, ICON_SVGS, COLORS, createFavoriteEditorUI } from './renderer-ui.js';
 import { ThumbnailQueueManager, thumbnailWorkerPool, evictThumbnailCache, cleanupContext, resetThumbnailPreloader } from './renderer-thumbnails.js';
 import { debounce, getStreamUrl } from '../common/utils.js';
-import { installBrowserShortcutBlocker } from '../common/browser-shortcuts.js';
+import { installBrowserShortcutBlocker, isContextMenuShortcutKey } from '../common/browser-shortcuts.js';
 import { validateFilename, getParentDirectory, isSameOrSubdirectory, replaceDirectoryPrefix } from '../common/path-utils.js';
 import { extractMetadataFields, highlightSearchTerms, buildInspectorSections, createSearchTermsRegex } from '../common/metadata-format.js';
 import { resolvePathDisplay } from './favorite-icons.js';
@@ -1597,11 +1597,54 @@ const closeAllMenus = (e) => {
   document.querySelectorAll('.context-menu-item.open').forEach(el => el.classList.remove('open'));
 };
 
+let _suppressNextSyntheticContextMenuUntil = 0;
+
+/**
+ * テキスト編集用の入力要素（input/textarea/contentEditable）かを判定する
+ * （チェックボックス・レンジスライダー等はブラウザ既定メニュー抑止の対象とする）
+ * @param {EventTarget|null} target
+ * @returns {boolean}
+ */
+function isTextEditableElement(target) {
+  const el = target && target.nodeType === Node.TEXT_NODE ? target.parentElement : target;
+  if (!el) return false;
+  if (el.isContentEditable) return true;
+  const tag = el.tagName ? el.tagName.toLowerCase() : '';
+  if (tag === 'textarea') return true;
+  if (tag === 'input') {
+    const type = (el.type || 'text').toLowerCase();
+    return !['checkbox', 'radio', 'range', 'button', 'submit', 'reset', 'file', 'color'].includes(type);
+  }
+  return false;
+}
+
 // 全てのマウス・タッチ操作の「キャプチャフェーズ（最優先）」で強制実行する
-window.addEventListener('pointerdown', closeAllMenus, true);
-window.addEventListener('mousedown', closeAllMenus, true);
+window.addEventListener('pointerdown', (e) => {
+  _suppressNextSyntheticContextMenuUntil = 0;
+  closeAllMenus(e);
+}, true);
+window.addEventListener('mousedown', (e) => {
+  _suppressNextSyntheticContextMenuUntil = 0;
+  closeAllMenus(e);
+}, true);
 window.addEventListener('click', closeAllMenus, true);
-window.addEventListener('contextmenu', closeAllMenus, true);
+window.addEventListener('contextmenu', (e) => {
+  if (isTextEditableElement(e.target)) {
+    _suppressNextSyntheticContextMenuUntil = 0;
+    closeAllMenus(e);
+    return;
+  }
+  if (_suppressNextSyntheticContextMenuUntil > 0) {
+    const shouldSuppress = Date.now() <= _suppressNextSyntheticContextMenuUntil;
+    _suppressNextSyntheticContextMenuUntil = 0;
+    if (shouldSuppress) {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
+  }
+  closeAllMenus(e);
+}, true);
 
 
 initDragTooltip();
@@ -1631,6 +1674,157 @@ function handleItemDblClick(e, isGrid) {
 
 let itemContextMenuSeq = 0;
 
+/**
+ * 現在選択中のファイル（単一・複数）に対応するサムネイル/リスト行のコンテキストメニューを表示する
+ * マウス右クリックとキーボード（Menuキー / Shift+F10）の両経路から共用する
+ * @param {number} clientX
+ * @param {number} clientY
+ * @param {boolean} isGrid
+ */
+async function showSelectedThumbnailContextMenu(clientX, clientY, isGrid) {
+  const selectionSet = appState.selection.size > 0
+    ? appState.selection
+    : (appState.selectedIndex > -1 ? new Set([appState.selectedIndex]) : new Set());
+  if (selectionSet.size === 0) return;
+
+  const reqId = ++itemContextMenuSeq;
+  const selectedFilePaths = await getSelectedFilePathsForSendTo(selectionSet);
+  if (reqId !== itemContextMenuSeq) return;
+
+  contextMenuManager.show('thumbnail-item', {
+    selectionSize: selectionSet.size,
+    selectedFilePaths,
+    hasSelectedFiles: selectedFilePaths.length > 0,
+    isGrid
+  }, clientX, clientY);
+}
+
+/**
+ * フォルダツリーの選択中ノード向けコンテキストメニューを表示する
+ * @param {HTMLElement} itemDiv
+ * @param {number} clientX
+ * @param {number} clientY
+ */
+function showFolderTreeContextMenu(itemDiv, clientX, clientY) {
+  if (!itemDiv) return;
+  const activeItem = document.querySelector('#dir-tree .tree-item.selected');
+  if (activeItem) activeItem.classList.remove('selected');
+  itemDiv.classList.add('selected');
+
+  const isRoot = itemDiv.dataset.isRoot === 'true';
+
+  contextMenuManager.show('folder-tree', {
+    targetFolder: {
+      path: itemDiv.dataset.path,
+      name: itemDiv.dataset.name
+    },
+    targetFolderElement: itemDiv,
+    isRoot
+  }, clientX, clientY);
+}
+
+/**
+ * キーボードからメニューを開く際のアンカー要素とコンテナから表示座標を算出する
+ * レイアウト未確定時（jsdom等）はフォールバック座標を返す
+ * @param {HTMLElement|null} targetEl
+ * @param {HTMLElement|null} containerEl
+ * @returns {{ x: number, y: number }}
+ */
+function resolveElementContextMenuCoords(targetEl, containerEl) {
+  const rect = targetEl && typeof targetEl.getBoundingClientRect === 'function'
+    ? targetEl.getBoundingClientRect()
+    : null;
+  const contRect = containerEl && typeof containerEl.getBoundingClientRect === 'function'
+    ? containerEl.getBoundingClientRect()
+    : null;
+
+  let baseRect = rect && rect.width > 0 && rect.height > 0 ? rect : null;
+  if (baseRect && contRect && contRect.width > 0 && contRect.height > 0) {
+    const left = Math.max(baseRect.left, contRect.left);
+    const right = Math.min(baseRect.right, contRect.right);
+    const top = Math.max(baseRect.top, contRect.top);
+    const bottom = Math.min(baseRect.bottom, contRect.bottom);
+    if (right > left && bottom > top) {
+      baseRect = { left, right, top, bottom, width: right - left, height: bottom - top };
+    } else {
+      baseRect = contRect;
+    }
+  } else if (!baseRect && contRect && contRect.width > 0 && contRect.height > 0) {
+    baseRect = contRect;
+  }
+
+  if (!baseRect) {
+    return { x: 100, y: 100 };
+  }
+
+  const maxW = Math.max(1, window.innerWidth || 1000);
+  const maxH = Math.max(1, window.innerHeight || 800);
+  const x = Math.max(0, Math.min(maxW - 1, Math.round(baseRect.left + baseRect.width / 2)));
+  const y = Math.max(0, Math.min(maxH - 1, Math.round(baseRect.top + baseRect.height / 2)));
+  return { x, y };
+}
+
+/**
+ * 現在の表示モード（グリッドまたはテーブル）から選択中ファイルのDOM要素を特定する
+ * @param {boolean} isGrid
+ * @returns {HTMLElement|null}
+ */
+function findSelectedFileElement(isGrid) {
+  const container = isGrid ? uiManager.elements.thumbnailGrid : uiManager.elements.fileListBody;
+  if (!container || typeof container.querySelector !== 'function') return null;
+
+  const targetIndex = appState.selectedIndex > -1
+    ? appState.selectedIndex
+    : (appState.selection.size > 0 ? Array.from(appState.selection)[0] : -1);
+  const selector = isGrid ? '.thumbnail-item' : 'tr';
+  if (targetIndex > -1) {
+    const indexedEl = container.querySelector(`${selector}[data-index="${targetIndex}"]`);
+    if (indexedEl) return indexedEl;
+  }
+  return container.querySelector(`${selector}.selected`);
+}
+
+/**
+ * Menuキー / Shift+F10 押下時に現在の選択状態・フォーカス領域に応じたアプリ側コンテキストメニューを開く
+ * @returns {Promise<boolean>} メニューを開いた場合 true
+ */
+async function openContextMenuFromKeyboard() {
+  const dupView = document.getElementById('duplicates-view');
+  if (dupView && !dupView.hidden) return false;
+
+  const activeEl = document.activeElement;
+  if (activeEl && activeEl.closest && (activeEl.closest('#directories-section') || activeEl.closest('#dir-tree'))) {
+    const selectedFolder = document.querySelector('#dir-tree .tree-item.selected');
+    if (selectedFolder) {
+      const { x, y } = resolveElementContextMenuCoords(selectedFolder, document.getElementById('directories-section'));
+      closeAllMenus();
+      showFolderTreeContextMenu(selectedFolder, x, y);
+      return true;
+    }
+  }
+
+  if (appState.selection.size > 0 || appState.selectedIndex > -1) {
+    const isGrid = appState.activeCenterPane !== 'table';
+    const targetEl = findSelectedFileElement(isGrid);
+    const containerEl = isGrid ? uiManager.elements.thumbnailGrid : document.getElementById('center-top');
+    const { x, y } = resolveElementContextMenuCoords(targetEl, containerEl);
+    closeAllMenus();
+    await showSelectedThumbnailContextMenu(x, y, isGrid);
+    return true;
+  }
+
+  if (appState.currentDirectory || (activeEl && activeEl.closest && (activeEl.closest('#center-bottom') || activeEl.closest('#center-top')))) {
+    const isGrid = appState.activeCenterPane !== 'table';
+    const containerEl = isGrid ? uiManager.elements.thumbnailGrid : document.getElementById('center-top');
+    const { x, y } = resolveElementContextMenuCoords(containerEl, containerEl);
+    closeAllMenus();
+    contextMenuManager.show('grid-background', { isGrid }, x, y);
+    return true;
+  }
+
+  return false;
+}
+
 async function handleItemContextMenu(e, isGrid) {
   appState.activeCenterPane = isGrid ? 'grid' : 'table';
   e.preventDefault();
@@ -1651,16 +1845,7 @@ async function handleItemContextMenu(e, isGrid) {
 
   if (!appState.selection.has(index)) selectImage(index);
 
-  const reqId = ++itemContextMenuSeq;
-  const selectedFilePaths = await getSelectedFilePathsForSendTo(appState.selection);
-  if (reqId !== itemContextMenuSeq) return;
-
-  contextMenuManager.show('thumbnail-item', {
-    selectionSize: appState.selection.size,
-    selectedFilePaths,
-    hasSelectedFiles: selectedFilePaths.length > 0,
-    isGrid
-  }, e.clientX, e.clientY);
+  await showSelectedThumbnailContextMenu(e.clientX, e.clientY, isGrid);
 }
 
 uiManager.elements.thumbnailGrid.addEventListener('click', (e) => handleItemClick(e, true));
@@ -1836,20 +2021,7 @@ uiManager.elements.dirTree.addEventListener('contextmenu', (e) => {
   e.preventDefault();
   e.stopPropagation();
 
-  const activeItem = document.querySelector('#dir-tree .tree-item.selected');
-  if (activeItem) activeItem.classList.remove('selected');
-  itemDiv.classList.add('selected');
-
-  const isRoot = itemDiv.dataset.isRoot === 'true';
-
-  contextMenuManager.show('folder-tree', {
-    targetFolder: {
-      path: itemDiv.dataset.path,
-      name: itemDiv.dataset.name
-    },
-    targetFolderElement: itemDiv,
-    isRoot
-  }, e.clientX, e.clientY);
+  showFolderTreeContextMenu(itemDiv, e.clientX, e.clientY);
 });
 
 initDirTreeDnd(uiManager.elements.dirTree, {
@@ -1994,8 +2166,8 @@ export const globalKeydownHandler = async (e) => {
     return;
   }
 
-  // 3. テキスト入力欄フォーカス時は、Escape以外の一般ショートカットを無視
-  if ((activeTagName === 'input' || activeTagName === 'textarea') && e.key !== 'Escape') {
+  // 3. テキスト入力欄フォーカス時は、Escape以外の一般ショートカットを無視（Menuキー/Shift+F10も通常テキストメニューを妨げない）
+  if ((activeTagName === 'input' || activeTagName === 'textarea' || (document.activeElement && document.activeElement.isContentEditable)) && e.key !== 'Escape') {
     return;
   }
 
@@ -2057,6 +2229,15 @@ export const globalKeydownHandler = async (e) => {
 
   // 5. モーダル・ダイアログ・オーバーレイ表示中は、背後のアイテムに対するショートカットキー実行をガード
   if (isModalOrOverlayOpen()) {
+    return;
+  }
+
+  // 5.5 Menu キー / Shift+F10 によるアプリ側コンテキストメニュー表示
+  if (isContextMenuShortcutKey(e)) {
+    e.preventDefault();
+    e.stopPropagation();
+    _suppressNextSyntheticContextMenuUntil = Date.now() + 400;
+    await openContextMenuFromKeyboard();
     return;
   }
 
@@ -2352,6 +2533,11 @@ export const globalKeydownHandler = async (e) => {
 window.addEventListener('keydown', globalKeydownHandler);
 
 document.addEventListener('contextmenu', (e) => {
+  // テキスト入力要素（検索欄・アドレスバー等）では通常のテキスト編集コンテキストメニューを許可する
+  if (isTextEditableElement(e.target)) {
+    if (typeof closeAllMenus === 'function') closeAllMenus(e);
+    return;
+  }
   e.preventDefault();
   if (typeof closeAllMenus === 'function') closeAllMenus(e);
 });

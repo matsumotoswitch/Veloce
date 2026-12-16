@@ -61,7 +61,7 @@ import {
   updateMetadataOverlay
 } from './viewer-ui.js';
 import { debounce, getStreamUrl, applyGlowEffect, isVideoFile, isAudioFile, getAudioCoverUrl, AUDIO_PLACEHOLDER_URL, formatDurationSeconds } from '../common/utils.js';
-import { installBrowserShortcutBlocker } from '../common/browser-shortcuts.js';
+import { installBrowserShortcutBlocker, isContextMenuShortcutKey } from '../common/browser-shortcuts.js';
 import { isSameOrSubdirectory, replaceDirectoryPrefix } from '../common/path-utils.js';
 
 installBrowserShortcutBlocker();
@@ -1635,7 +1635,10 @@ viewerUI.applyBorderVisibility();
 // 5. Event Handlers (Mouse & Keyboard)
 // ============================================================================
 
+let _suppressNextKeyboardContextMenuUntil = 0;
+
 window.addEventListener('mousedown', (e) => {
+  _suppressNextKeyboardContextMenuUntil = 0;
   // ウィンドウがフォーカスを取得した直後のクリック（フォーカス目的のクリック）を画像送りとして扱わない
   if (Date.now() - viewerState.lastFocusTime < CONFIG.FOCUS_DELAY) {
     viewerState.ignoreNextClick = true;
@@ -1733,7 +1736,12 @@ window.addEventListener('keyup', (e) => {
 });
 
 window.addEventListener('contextmenu', (e) => {
-  e.preventDefault(); 
+  e.preventDefault();
+  if (_suppressNextKeyboardContextMenuUntil > 0) {
+    const shouldSuppress = Date.now() <= _suppressNextKeyboardContextMenuUntil;
+    _suppressNextKeyboardContextMenuUntil = 0;
+    if (shouldSuppress) return;
+  }
   if (viewerState.ignoreNextClick) return; // フォーカス目的の右クリックを無視
   showNext(); // 右クリックで次の画像へ
 });
@@ -2104,6 +2112,12 @@ window.addEventListener('keydown', async (e) => {
   // Ctrl+Shift+I で開発者ツールをトグル表示
   if (e.ctrlKey && e.shiftKey && (e.key === 'i' || e.key === 'I')) {
     e.preventDefault();
+    return;
+  }
+
+  // キーボードの Menu / Shift+F10 に追随する合成 contextmenu イベントで誤った次画像送りを起こさない（ブラウザ既定メニューは contextmenu 側で抑止）
+  if (isContextMenuShortcutKey(e)) {
+    _suppressNextKeyboardContextMenuUntil = Date.now() + 400;
     return;
   }
 
