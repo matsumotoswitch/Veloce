@@ -198,12 +198,30 @@ export function showDiffModal(file1, file2, meta1 = {}, meta2 = {}, uiInstance =
   }
 
   contentHtml += renderSideBySideSection('画像サイズ', d1.params.resolution, d2.params.resolution, true);
+  if (d1.params.generationTime || d2.params.generationTime) {
+    contentHtml += renderSideBySideSection('生成時間', d1.params.generationTime, d2.params.generationTime, true);
+  }
   contentHtml += renderSideBySideSection('シード値', d1.params.seed, d2.params.seed, true);
   contentHtml += renderSideBySideSection('ステップ', d1.params.steps, d2.params.steps, true);
   contentHtml += renderSideBySideSection('サンプラー', d1.params.sampler, d2.params.sampler, true);
+  if (d1.params.noiseSchedule || d2.params.noiseSchedule) {
+    contentHtml += renderSideBySideSection('ノイズスケジュール', d1.params.noiseSchedule, d2.params.noiseSchedule, true);
+  }
   contentHtml += renderSideBySideSection('プロンプトガイダンス', d1.params.scale, d2.params.scale, true);
   contentHtml += renderSideBySideSection('プロンプトガイダンスの再調整', d1.params.cfg_rescale, d2.params.cfg_rescale, true);
   contentHtml += renderSideBySideSection('除外したい要素の強さ', d1.params.uncond_scale, d2.params.uncond_scale, true);
+  if (d1.params.varietyPlus || d2.params.varietyPlus) {
+    contentHtml += renderSideBySideSection('多様性+', d1.params.varietyPlus, d2.params.varietyPlus, true);
+  }
+  if (d1.params.decrisper || d2.params.decrisper) {
+    contentHtml += renderSideBySideSection('デクリスパー', d1.params.decrisper, d2.params.decrisper, true);
+  }
+  if (d1.params.smea || d2.params.smea) {
+    contentHtml += renderSideBySideSection('SMEA', d1.params.smea, d2.params.smea, true);
+  }
+  if (d1.params.controlnet || d2.params.controlnet) {
+    contentHtml += renderSideBySideSection('ControlNet', d1.params.controlnet, d2.params.controlnet, true);
+  }
   contentHtml += renderSideBySideSection('生成パラメータ (Raw)', d1.params.rawParameters, d2.params.rawParameters);
 
   const src1 = window.veloceAPI.convertFileSrc(file1.path);

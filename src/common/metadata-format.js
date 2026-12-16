@@ -424,6 +424,64 @@ export function formatImg2ImgSummary(img2img) {
   return metrics.length > 0 ? metrics.join(' / ') : null;
 }
 
+const DECIMAL_NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+/**
+ * 生成時間（Generation time / Generation_time）を表示用に整形します。
+ * 値が数値（有限数値または 10 進数値文字列）の場合は秒数として小数 3 桁＋「秒」（例: `2.556秒`）で返し、
+ * 数値でない場合は元の文字列をそのまま返します。空・未設定の場合は null を返します。
+ * @param {string|number|null|undefined} raw
+ * @returns {string|null}
+ */
+export function formatGenerationTime(raw) {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) ? `${raw.toFixed(3)}秒` : null;
+  }
+  if (typeof raw !== 'string') {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return null;
+  }
+  if (DECIMAL_NUMBER_RE.test(trimmed)) {
+    const num = Number(trimmed);
+    if (Number.isFinite(num)) {
+      return `${num.toFixed(3)}秒`;
+    }
+  }
+  return raw;
+}
+
+/**
+ * メタデータから生成時間（Generation time / Generation_time 等）を抽出して表示用に整形します。
+ * 値が存在しない・空白のみの場合は null を返します。
+ * @param {object} p
+ * @param {object} [meta]
+ * @param {object} [file]
+ * @returns {string|null}
+ */
+export function extractGenerationTime(p, meta, file) {
+  const candidates = [
+    p && p.generationTime,
+    p && p['Generation time'],
+    p && p.Generation_time,
+    p && p.generation_time,
+    meta && meta.generationTime,
+    meta && meta['Generation time'],
+    meta && meta.Generation_time,
+    meta && meta.generation_time,
+    file && file.generationTime
+  ];
+  for (let i = 0; i < candidates.length; i++) {
+    const formatted = formatGenerationTime(candidates[i]);
+    if (formatted !== null) {
+      return formatted;
+    }
+  }
+  return null;
+}
+
 /**
  * 画像ファイルとメタデータからインスペクター/Diff共通の構造を抽出します。
  * @param {object} file
@@ -642,6 +700,24 @@ export function extractMetadataFields(file, meta = {}) {
     sampler += ' (karras)';
   }
 
+  const generationTime = extractGenerationTime(p, meta, file);
+  const noiseSchedule = (typeof p.noise_schedule === 'string' && p.noise_schedule.trim() !== '')
+    ? p.noise_schedule.trim()
+    : null;
+  const skipCfgAboveSigma = getFiniteNumber(p.skip_cfg_above_sigma);
+  const varietyPlus = skipCfgAboveSigma !== null
+    ? `有効 (閾値: ${formatMetadataNumber(skipCfgAboveSigma)})`
+    : null;
+  const decrisper = p.dynamic_thresholding === true ? '有効' : null;
+  const smea = p.sm_dyn === true ? 'SMEA + DYN' : (p.sm === true ? 'SMEA' : null);
+  let controlnet = null;
+  if (typeof p.controlnet_model === 'string' && p.controlnet_model.trim() !== '') {
+    const cnStrength = getFiniteNumber(p.controlnet_strength);
+    controlnet = cnStrength !== null
+      ? `${p.controlnet_model.trim()} (強度: ${formatMetadataNumber(cnStrength)})`
+      : p.controlnet_model.trim();
+  }
+
   data.params = {
     title: p.title ?? null,
     artist: p.artist ?? null,
@@ -651,12 +727,18 @@ export function extractMetadataFields(file, meta = {}) {
     recordingDate: formatRecordingDate(p.recordingDate),
     duration: p.duration ?? (typeof p.durationSecs === 'number' && p.durationSecs > 0 ? formatDurationSeconds(p.durationSecs) : null),
     resolution: res,
+    generationTime,
     seed: p.seed ?? file.seed ?? null,
     steps: formatMetadataNumber(p.steps ?? file.steps ?? null),
     sampler,
+    noiseSchedule,
     scale: p.scale ?? file.scale ?? null,
     cfg_rescale: p.cfg_rescale ?? file.cfg_rescale ?? null,
     uncond_scale: p.uncond_scale ?? file.uncond_scale ?? null,
+    varietyPlus,
+    decrisper,
+    smea,
+    controlnet,
     rawParameters: p.rawParameters ?? file.rawParameters ?? null,
     img2imgStrength: isImg2ImgRequest ? getFiniteNumber(p.strength) : null,
     img2imgNoise: isImg2ImgRequest ? getFiniteNumber(p.noise) : null,
@@ -840,13 +922,37 @@ export function buildInspectorSections(data) {
   }
 
   sections.push(
-    { title: '画像サイズ', value: data.params.resolution, isParam: true },
+    { title: '画像サイズ', value: data.params.resolution, isParam: true }
+  );
+  if (data.params.generationTime) {
+    sections.push({ title: '生成時間', value: data.params.generationTime, isParam: true });
+  }
+  sections.push(
     { title: 'シード値', value: data.params.seed, isParam: true },
     { title: 'ステップ', value: data.params.steps, isParam: true },
-    { title: 'サンプラー', value: data.params.sampler, isParam: true },
+    { title: 'サンプラー', value: data.params.sampler, isParam: true }
+  );
+  if (data.params.noiseSchedule) {
+    sections.push({ title: 'ノイズスケジュール', value: data.params.noiseSchedule, isParam: true });
+  }
+  sections.push(
     { title: 'プロンプトガイダンス', value: data.params.scale, isParam: true },
     { title: 'プロンプトガイダンスの再調整', value: data.params.cfg_rescale, isParam: true },
-    { title: '除外したい要素の強さ', value: data.params.uncond_scale, isParam: true },
+    { title: '除外したい要素の強さ', value: data.params.uncond_scale, isParam: true }
+  );
+  if (data.params.varietyPlus) {
+    sections.push({ title: '多様性+', value: data.params.varietyPlus, isParam: true });
+  }
+  if (data.params.decrisper) {
+    sections.push({ title: 'デクリスパー', value: data.params.decrisper, isParam: true });
+  }
+  if (data.params.smea) {
+    sections.push({ title: 'SMEA', value: data.params.smea, isParam: true });
+  }
+  if (data.params.controlnet) {
+    sections.push({ title: 'ControlNet', value: data.params.controlnet, isParam: true });
+  }
+  sections.push(
     { title: '生成パラメータ (Raw)', value: data.params.rawParameters, isRaw: true }
   );
 
@@ -1006,6 +1112,7 @@ function parseComfyUI(file, meta, p) {
     chars: [],
     params: {
       resolution: res,
+      generationTime: extractGenerationTime(p, meta, file),
       seed: seed,
       steps: steps ? formatMetadataNumber(steps) : null,
       sampler: samplerName,
@@ -1098,6 +1205,7 @@ function parseA1111(file, meta, p) {
     chars: [],
     params: {
       resolution: resolutionStr,
+      generationTime: extractGenerationTime(p, meta, file),
       seed: parsedParams['Seed'] || null,
       steps: parsedParams['Steps'] ? formatMetadataNumber(parsedParams['Steps']) : null,
       sampler: parsedParams['Sampler'] || null,
@@ -1176,6 +1284,7 @@ function parseComfyUIPromptFormat(file, meta, p) {
     chars: [],
     params: {
       resolution: res,
+      generationTime: extractGenerationTime(p, meta, file),
       seed: seed,
       steps: steps ? formatMetadataNumber(steps) : null,
       sampler: samplerName,

@@ -15,6 +15,8 @@ import {
   formatVibeTransfersSummary,
   formatImg2ImgSummary,
   formatRawMetadataText,
+  formatGenerationTime,
+  extractGenerationTime,
   RAW_JSON_STRING_TRUNCATE_LENGTH,
   RAW_TEXT_TRUNCATE_LENGTH
 } from '../src/common/metadata-format.js';
@@ -1032,6 +1034,138 @@ describe('Metadata Format Utils', () => {
         expect(res.isJson).toBe(false);
         expect(res.fullText).toBe('NovelAI Diffusion V5');
         expect(res.displayText).toBe('NovelAI Diffusion V5');
+      });
+    });
+
+    describe('Generation time display & audited NovelAI Comment JSON parameters', () => {
+      it('should display "生成時間" formatted to 3 decimal places + "秒" for numeric "Generation time" and "Generation_time", and keep non-numeric strings verbatim', () => {
+        const extractedSpace = extractMetadataFields(
+          { name: 'nai_space.png' },
+          {
+            prompt: '1girl',
+            source: 'NovelAI Diffusion V4.5',
+            params: { 'Generation time': '3.258969819173217', steps: 28 }
+          }
+        );
+        expect(extractedSpace.params.generationTime).toBe('3.259秒');
+        const spaceSections = buildInspectorSections(extractedSpace);
+        const spaceGenSec = spaceSections.find(s => s.title === '生成時間');
+        expect(spaceGenSec).toEqual({ title: '生成時間', value: '3.259秒', isParam: true });
+
+        const extractedUnderscore = extractMetadataFields(
+          { name: 'nai_under.png' },
+          {
+            prompt: '1girl',
+            source: 'NovelAI Diffusion V4.5',
+            params: { Generation_time: '2.556', steps: 28 }
+          }
+        );
+        expect(extractedUnderscore.params.generationTime).toBe('2.556秒');
+        const underSections = buildInspectorSections(extractedUnderscore);
+        const underGenSec = underSections.find(s => s.title === '生成時間');
+        expect(underGenSec).toEqual({ title: '生成時間', value: '2.556秒', isParam: true });
+
+        // JSON 数値型や整数も小数 3 桁＋「秒」で整形されること
+        expect(formatGenerationTime(4.5)).toBe('4.500秒');
+        expect(extractGenerationTime({ generationTime: '10' })).toBe('10.000秒');
+
+        // 数値でない文字列は元の文字列をそのまま表示すること
+        const rawNonNumeric = 'approx 3s';
+        const extractedNonNumeric = extractMetadataFields(
+          { name: 'nai_non_numeric.png' },
+          {
+            prompt: '1girl',
+            params: { generationTime: rawNonNumeric }
+          }
+        );
+        expect(extractedNonNumeric.params.generationTime).toBe(rawNonNumeric);
+        expect(buildInspectorSections(extractedNonNumeric).find(s => s.title === '生成時間')).toEqual({
+          title: '生成時間',
+          value: rawNonNumeric,
+          isParam: true
+        });
+      });
+
+      it('should omit "生成時間" section when generation time is absent or blank', () => {
+        const extractedAbsent = extractMetadataFields(
+          { name: 'no_gen_time.png' },
+          { prompt: '1girl', params: { steps: 28 } }
+        );
+        expect(extractedAbsent.params.generationTime).toBeNull();
+        const absentSections = buildInspectorSections(extractedAbsent);
+        expect(absentSections.some(s => s.title === '生成時間')).toBe(false);
+
+        const extractedBlank = extractMetadataFields(
+          { name: 'blank_gen_time.png' },
+          { prompt: '1girl', params: { 'Generation time': '   ', Generation_time: '' } }
+        );
+        expect(extractedBlank.params.generationTime).toBeNull();
+        expect(buildInspectorSections(extractedBlank).some(s => s.title === '生成時間')).toBe(false);
+      });
+
+      it('should surface audited NovelAI generation params when present/enabled and omit them when disabled or internal', () => {
+        const extractedFull = extractMetadataFields(
+          { name: 'nai_full_params.png' },
+          {
+            prompt: '1girl',
+            source: 'NovelAI Diffusion V4.5',
+            params: {
+              noise_schedule: 'karras',
+              skip_cfg_above_sigma: 19,
+              dynamic_thresholding: true,
+              sm: true,
+              sm_dyn: true,
+              controlnet_model: 'hed',
+              controlnet_strength: 0.75,
+              signed_hash: 'abcdef0123456789',
+              n_samples: 1,
+              stream: 'msgpack',
+              version: 1
+            }
+          }
+        );
+
+        const fullSections = buildInspectorSections(extractedFull);
+        expect(fullSections.find(s => s.title === 'ノイズスケジュール')?.value).toBe('karras');
+        expect(fullSections.find(s => s.title === '多様性+')?.value).toBe('有効 (閾値: 19)');
+        expect(fullSections.find(s => s.title === 'デクリスパー')?.value).toBe('有効');
+        expect(fullSections.find(s => s.title === 'SMEA')?.value).toBe('SMEA + DYN');
+        expect(fullSections.find(s => s.title === 'ControlNet')?.value).toBe('hed (強度: 0.75)');
+
+        // 内部用キーがセクションとして露出しないこと
+        const titles = fullSections.map(s => s.title);
+        expect(titles).not.toContain('signed_hash');
+        expect(titles).not.toContain('n_samples');
+        expect(titles).not.toContain('stream');
+
+        // sm のみ true（sm_dyn: false）の場合は "SMEA" となること
+        const extractedSmeaOnly = extractMetadataFields(
+          { name: 'nai_smea.png' },
+          { prompt: '1girl', params: { sm: true, sm_dyn: false } }
+        );
+        expect(buildInspectorSections(extractedSmeaOnly).find(s => s.title === 'SMEA')?.value).toBe('SMEA');
+
+        // 無効・未設定時は余計な項目を表示しないこと
+        const extractedDisabled = extractMetadataFields(
+          { name: 'nai_disabled.png' },
+          {
+            prompt: '1girl',
+            params: {
+              noise_schedule: '',
+              skip_cfg_above_sigma: null,
+              dynamic_thresholding: false,
+              sm: false,
+              sm_dyn: false,
+              controlnet_model: null
+            }
+          }
+        );
+        const disabledSections = buildInspectorSections(extractedDisabled);
+        expect(disabledSections.some(s => s.title === 'ノイズスケジュール')).toBe(false);
+        expect(disabledSections.some(s => s.title === '多様性+')).toBe(false);
+        expect(disabledSections.some(s => s.title === 'デクリスパー')).toBe(false);
+        expect(disabledSections.some(s => s.title === 'SMEA')).toBe(false);
+        expect(disabledSections.some(s => s.title === 'ControlNet')).toBe(false);
       });
     });
   });

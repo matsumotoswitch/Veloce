@@ -269,6 +269,68 @@ pub(crate) fn commit_pending_metadata_batch(
 pub(crate) const STEALTH_SCHEMA_VERSION: u64 = 2;
 /// JPEG メタデータ抽出仕様バージョン（COMセグメント・JSON直接検出・Photoshop 8BIM対応）。過去キャッシュを自己修復させる。
 pub(crate) const JPEG_SCHEMA_VERSION: u64 = 5;
+/// PNG 補助テキストチャンク（`Generation time` / `Generation_time` 等）抽出仕様バージョン。
+pub(crate) const PNG_TEXT_SCHEMA_VERSION: u64 = 1;
+
+/// PNG テキストチャンクマップから生成時間（`Generation time` または `Generation_time`）を元の文字列のまま抽出する。
+fn extract_generation_time_from_str_map(
+    map: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    for key in ["Generation time", "Generation_time"] {
+        if let Some(val) = map.get(key) {
+            let cleaned = val.trim_end_matches('\0');
+            if !cleaned.trim().is_empty() {
+                return Some(cleaned.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 解析済み JSON オブジェクト（WebP 二重エンコード・Stealth PNGInfo・JPEG COM/EXIF 等）から
+/// 生成時間（文字列または数値）を元の表現のまま抽出する。
+fn extract_generation_time_from_json(obj: &serde_json::Value) -> Option<String> {
+    for key in [
+        "generationTime",
+        "Generation time",
+        "Generation_time",
+        "generation_time",
+    ] {
+        if let Some(val) = obj.get(key) {
+            if let Some(s) = val.as_str() {
+                let cleaned = s.trim_end_matches('\0');
+                if !cleaned.trim().is_empty() {
+                    return Some(cleaned.to_string());
+                }
+            } else if val.is_number() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// PNG ファイルのテキストチャンクのみを軽量走査し、`Generation time` / `Generation_time` を抽出する。
+/// 既存キャッシュ済み PNG に対するオンデマンド補完用（画像デコードを行わない）。
+fn extract_png_generation_time_only(path: &str) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mmap = unsafe { memmap2::MmapOptions::new().map(&file).ok()? };
+    let (ordered, _, _, _) = scan_png_chunks_ordered(&mmap[..]);
+    let mut fallback_underscore: Option<String> = None;
+    for (keyword, _kind, text) in ordered {
+        let cleaned = text.trim_end_matches('\0');
+        if cleaned.trim().is_empty() {
+            continue;
+        }
+        if keyword == "Generation time" {
+            return Some(cleaned.to_string());
+        }
+        if keyword == "Generation_time" && fallback_underscore.is_none() {
+            fallback_underscore = Some(cleaned.to_string());
+        }
+    }
+    fallback_underscore
+}
 
 /// ファイル先頭12バイトのマジックバイトから実際の画像コンテナ形式（"png" / "jpeg" / "webp"）を判定する。
 /// マジックバイトを読み取れない場合や既知のシグネチャに一致しない場合は、従来どおり拡張子（`lower_path`）で判定する。
@@ -396,6 +458,40 @@ pub(crate) fn get_full_metadata_for_path_with_stat_inner(
                         let needs_audio_reparse = crate::audio::is_audio_path(file_path)
                             && cached_meta.params.get("tagSchema").and_then(|v| v.as_u64()) != Some(2);
                         if is_valid_source && !needs_stealth_retry && !needs_jpeg_retry && !needs_audio_reparse {
+                            if cached_meta.metadata_source == "PNG Chunks"
+                                && extract_generation_time_from_json(&cached_meta.params).is_none()
+                                && cached_meta
+                                    .params
+                                    .get("pngTextSchema")
+                                    .and_then(|v| v.as_u64())
+                                    != Some(PNG_TEXT_SCHEMA_VERSION)
+                            {
+                                if let Some(gen_time) = extract_png_generation_time_only(file_path) {
+                                    if !cached_meta.params.is_object() {
+                                        cached_meta.params =
+                                            serde_json::Value::Object(serde_json::Map::new());
+                                    }
+                                    if let serde_json::Value::Object(ref mut map) = cached_meta.params {
+                                        map.insert(
+                                            "generationTime".to_string(),
+                                            serde_json::Value::String(gen_time),
+                                        );
+                                        map.insert(
+                                            "pngTextSchema".to_string(),
+                                            serde_json::json!(PNG_TEXT_SCHEMA_VERSION),
+                                        );
+                                    }
+                                    let row = build_metadata_cache_row(
+                                        file_path,
+                                        file_size,
+                                        mtime_millis,
+                                        ctime_millis,
+                                        &cached_meta,
+                                    );
+                                    save_metadata_cache_row_if_needed(auto_save, &row, db_conn);
+                                    return (cached_meta, mtime_millis, file_size, row);
+                                }
+                            }
                             return (cached_meta, mtime_millis, file_size, None);
                         }
                     }
@@ -424,6 +520,7 @@ pub(crate) fn get_full_metadata_for_path_with_stat_inner(
     let is_jpeg = container == "jpeg";
     let mut png_color_type = 0u8;
     let mut detected_source = String::new();
+    let mut outer_generation_time: Option<String> = None;
     let (raw_description, mut raw_comment, raw_parameters, mut source, width, height): (String, String, String, String, u32, u32) = if is_png {
         let (chunks, _chunk_types, w, h, ct) = parse_png_chunks_with_dimensions_and_types(file_path);
         png_color_type = ct;
@@ -443,10 +540,11 @@ pub(crate) fn get_full_metadata_for_path_with_stat_inner(
             .or(chunks.get("Software"))
             .cloned()
             .unwrap_or_default();
+        outer_generation_time = extract_generation_time_from_str_map(&chunks);
 
         let mut has_chunk_metadata = false;
 
-        if !comment.trim().is_empty() || !params.trim().is_empty() {
+        if !comment.trim().is_empty() || !params.trim().is_empty() || outer_generation_time.is_some() {
             has_chunk_metadata = true;
         }
 
@@ -542,6 +640,14 @@ pub(crate) fn get_full_metadata_for_path_with_stat_inner(
                     comment.push_str("\n");
                     comment.push_str(&com_str);
                 }
+            }
+        }
+        if let Some(gt) = exif_data.get("GenerationTime") {
+            let gt_str = decode_metadata_string(gt)
+                .trim_end_matches('\0')
+                .to_string();
+            if !gt_str.trim().is_empty() {
+                outer_generation_time = Some(gt_str);
             }
         }
         if let Some(sw) = exif_data.get("Software") {
@@ -976,10 +1082,27 @@ pub(crate) fn get_full_metadata_for_path_with_stat_inner(
         }
     }
 
+    let resolved_generation_time = outer_generation_time
+        .or_else(|| extract_generation_time_from_json(&params));
+    if let Some(gen_time) = resolved_generation_time {
+        if !params.is_object() {
+            params = serde_json::Value::Object(serde_json::Map::new());
+        }
+        if let serde_json::Value::Object(ref mut map) = params {
+            map.insert(
+                "generationTime".to_string(),
+                serde_json::Value::String(gen_time),
+            );
+        }
+    }
+
     let is_png_or_webp = is_png || is_webp;
     if is_png_or_webp {
         if let serde_json::Value::Object(ref mut map) = params {
             map.insert("stealthSchema".to_string(), serde_json::json!(STEALTH_SCHEMA_VERSION));
+            if is_png {
+                map.insert("pngTextSchema".to_string(), serde_json::json!(PNG_TEXT_SCHEMA_VERSION));
+            }
         }
     }
 
@@ -2119,6 +2242,11 @@ pub(crate) fn parse_xmp_metadata(xmp_bytes: &[u8], results: &mut std::collection
         results
             .entry("Software".to_string())
             .or_insert_with(|| sw.into_bytes());
+    }
+    if let Some(gt) = extract_xmp_field(&xml, &["exif:Generation_time", "nai:Generation_time", "Generation_time"]) {
+        results
+            .entry("GenerationTime".to_string())
+            .or_insert_with(|| gt.into_bytes());
     }
 }
 
@@ -4734,5 +4862,176 @@ mod tests {
         std::fs::write(&other_path, b"hello world").unwrap();
         let other_res = extract_raw_metadata(other_path.to_str().unwrap());
         assert!(other_res.entries.is_empty());
+    }
+
+    #[test]
+    fn test_extract_generation_time_png_jpeg_webp_and_absence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = r2d2_sqlite::SqliteConnectionManager::memory();
+        let pool = r2d2::Pool::builder().max_size(1).build(manager).unwrap();
+        {
+            let conn = pool.get().unwrap();
+            crate::init_cache_schema_ddl(&conn).unwrap();
+        }
+
+        let append_png_chunk = |buf: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]| {
+            buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            buf.extend_from_slice(kind);
+            buf.extend_from_slice(data);
+            buf.extend_from_slice(&0u32.to_be_bytes());
+        };
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&64u32.to_be_bytes());
+        ihdr.extend_from_slice(&64u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+
+        // 1. PNG tEXt "Generation time"（スペース表記・秒数）が元の文字列のまま抽出されること
+        let mut png_space = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        append_png_chunk(&mut png_space, b"IHDR", &ihdr);
+        append_png_chunk(&mut png_space, b"tEXt", b"Description\01girl, solo");
+        append_png_chunk(&mut png_space, b"tEXt", b"Generation time\03.258969819173217");
+        append_png_chunk(&mut png_space, b"tEXt", b"Comment\0{\"prompt\":\"1girl, solo\",\"steps\":28,\"noise_schedule\":\"karras\"}");
+        append_png_chunk(&mut png_space, b"IEND", &[]);
+        let png_space_path = tmp.path().join("gen_space.png");
+        std::fs::write(&png_space_path, &png_space).unwrap();
+        let (meta_space, _, _, _) = get_full_metadata_for_path_with_stat_inner(
+            png_space_path.to_str().unwrap(),
+            1000,
+            1000,
+            png_space.len() as u64,
+            &pool,
+            true,
+        );
+        assert_eq!(
+            meta_space.params.get("generationTime").and_then(|v| v.as_str()),
+            Some("3.258969819173217")
+        );
+
+        // 2. PNG iTXt "Generation_time"（アンダースコア表記）も元の文字列のまま抽出されること
+        let mut png_under = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        append_png_chunk(&mut png_under, b"IHDR", &ihdr);
+        append_png_chunk(&mut png_under, b"iTXt", b"Generation_time\0\0\0\0\02.556");
+        append_png_chunk(&mut png_under, b"tEXt", b"Comment\0{\"prompt\":\"1girl\",\"steps\":28}");
+        append_png_chunk(&mut png_under, b"IEND", &[]);
+        let png_under_path = tmp.path().join("gen_under.png");
+        std::fs::write(&png_under_path, &png_under).unwrap();
+        let (meta_under, _, _, _) = get_full_metadata_for_path_with_stat_inner(
+            png_under_path.to_str().unwrap(),
+            1000,
+            1000,
+            png_under.len() as u64,
+            &pool,
+            true,
+        );
+        assert_eq!(
+            meta_under.params.get("generationTime").and_then(|v| v.as_str()),
+            Some("2.556")
+        );
+
+        // 3. 既存キャッシュ済み PNG（pngTextSchema 未付与・generationTime 欠損）でもオンデマンド補完されること
+        let old_hash = crate::utils::hash_path_mtime_hex(png_space_path.to_str().unwrap(), 2000);
+        {
+            let conn = pool.get().unwrap();
+            let old_json = serde_json::json!({
+                "path": png_space_path.to_str().unwrap(),
+                "width": 64,
+                "height": 64,
+                "prompt": "1girl, solo",
+                "negative_prompt": "lowres",
+                "params": { "steps": 28, "stealthSchema": STEALTH_SCHEMA_VERSION },
+                "source": "NovelAI",
+                "metadata_source": "PNG Chunks"
+            }).to_string();
+            conn.execute(
+                "INSERT INTO cache (hash_key, metadata, width, height, path, size, mtime, ctime, last_accessed, metadata_source)
+                 VALUES (?, ?, 64, 64, ?, ?, 2000, 2000, 2000, 'PNG Chunks')",
+                rusqlite::params![old_hash, old_json, png_space_path.to_str().unwrap(), png_space.len() as i64],
+            ).unwrap();
+        }
+        let (healed_meta, _, _, healed_row) = get_full_metadata_for_path_with_stat_inner(
+            png_space_path.to_str().unwrap(),
+            2000,
+            2000,
+            png_space.len() as u64,
+            &pool,
+            true,
+        );
+        assert!(healed_row.is_some());
+        assert_eq!(
+            healed_meta.params.get("generationTime").and_then(|v| v.as_str()),
+            Some("3.258969819173217")
+        );
+
+        // 4. 生成時間を持たない PNG では generationTime が付かないこと
+        let mut png_none = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        append_png_chunk(&mut png_none, b"IHDR", &ihdr);
+        append_png_chunk(&mut png_none, b"tEXt", b"Comment\0{\"prompt\":\"1girl\",\"steps\":20}");
+        append_png_chunk(&mut png_none, b"IEND", &[]);
+        let png_none_path = tmp.path().join("gen_none.png");
+        std::fs::write(&png_none_path, &png_none).unwrap();
+        let (meta_none, _, _, _) = get_full_metadata_for_path_with_stat_inner(
+            png_none_path.to_str().unwrap(),
+            1000,
+            1000,
+            png_none.len() as u64,
+            &pool,
+            true,
+        );
+        assert_eq!(meta_none.params.get("generationTime"), None);
+
+        // 5. JPEG COM JSON に数値型の Generation time がある場合も抽出されること
+        let jpg_json = serde_json::json!({
+            "Description": "1girl, sunset",
+            "Source": "NovelAI Diffusion V5",
+            "Generation time": 4.12345,
+            "Comment": "{\"prompt\":\"1girl, sunset\",\"steps\":28}"
+        }).to_string();
+        let com_len = (jpg_json.len() + 2) as u16;
+        let mut jpg_bytes = vec![0xFF, 0xD8, 0xFF, 0xFE];
+        jpg_bytes.extend_from_slice(&com_len.to_be_bytes());
+        jpg_bytes.extend_from_slice(jpg_json.as_bytes());
+        jpg_bytes.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x40, 0x00, 0x40, 0x01, 0x01, 0x11, 0x00]);
+        jpg_bytes.extend_from_slice(&[0xFF, 0xD9]);
+        let jpg_path = tmp.path().join("gen_com.jpg");
+        std::fs::write(&jpg_path, &jpg_bytes).unwrap();
+        let (meta_jpg, _, _, _) = get_full_metadata_for_path_with_stat_inner(
+            jpg_path.to_str().unwrap(),
+            1000,
+            1000,
+            jpg_bytes.len() as u64,
+            &pool,
+            true,
+        );
+        assert_eq!(
+            meta_jpg.params.get("generationTime").and_then(|v| v.as_str()),
+            Some("4.12345")
+        );
+
+        // 6. WebP XMP に Generation_time がある場合は抽出されること
+        let webp_xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description exif:Generation_time="1.8754"/></rdf:RDF></x:xmpmeta>"#;
+        let mut webp_body = b"WEBP".to_vec();
+        webp_body.extend_from_slice(b"XMP ");
+        webp_body.extend_from_slice(&(webp_xmp.len() as u32).to_le_bytes());
+        webp_body.extend_from_slice(webp_xmp.as_bytes());
+        if webp_xmp.len() % 2 != 0 {
+            webp_body.push(0);
+        }
+        let mut webp_bytes = b"RIFF".to_vec();
+        webp_bytes.extend_from_slice(&(webp_body.len() as u32).to_le_bytes());
+        webp_bytes.extend_from_slice(&webp_body);
+        let webp_path = tmp.path().join("gen_xmp.webp");
+        std::fs::write(&webp_path, &webp_bytes).unwrap();
+        let (meta_webp, _, _, _) = get_full_metadata_for_path_with_stat_inner(
+            webp_path.to_str().unwrap(),
+            1000,
+            1000,
+            webp_bytes.len() as u64,
+            &pool,
+            true,
+        );
+        assert_eq!(
+            meta_webp.params.get("generationTime").and_then(|v| v.as_str()),
+            Some("1.8754")
+        );
     }
 }
