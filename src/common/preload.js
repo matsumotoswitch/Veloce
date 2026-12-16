@@ -49,6 +49,7 @@ const { LogicalSize, LogicalPosition } = tauriWindow;
  * @property {(filePath: string) => Promise<void>} copyImageToClipboard
  * @property {(filePath: string) => Promise<boolean>} trashFile
  * @property {(paths: string[]) => Promise<string[]>} trashFilesBatch
+ * @property {(paths: string[]) => Promise<{succeeded: string[], failed: Array<{path: string, reason: string}>}>} trashFilesBatchDetailed
  * @property {(callback: (payload: any) => void) => void} onFileChanged
  * @property {(callback: (payload: string) => void) => void} onFileRemoved
  * @property {(callback: () => void) => void} onDirectoryChanged
@@ -351,6 +352,12 @@ window.veloceAPI = {
    * @returns {Promise<string[]>} ゴミ箱への移動に成功したパスの配列。
    */
   trashFilesBatch: (paths) => invoke('trash_files_batch', { paths }),
+  /**
+   * 複数のファイルを一括でゴミ箱に移動し、成功パス一覧および失敗項目（パス・理由）を取得します。
+   * @param {string[]} paths - ゴミ箱に移動するファイルのパス配列。
+   * @returns {Promise<{succeeded: string[], failed: Array<{path: string, reason: string}>}>}
+   */
+  trashFilesBatchDetailed: (paths) => invoke('trash_files_batch_detailed', { paths }),
   /**
    * ファイルが追加または更新されたときの通知を受け取ります。
    */

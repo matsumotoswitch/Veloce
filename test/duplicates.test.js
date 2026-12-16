@@ -10,8 +10,16 @@ import {
 } from '../src/renderer/renderer-smart-folder.js';
 import {
   createDuplicatesController,
-  resolveDuplicateMemberThumbnail
+  resolveDuplicateMemberThumbnail,
+  DUPLICATE_KEEP_PRIORITY_FOLDERS_KEY,
+  BULK_DELETE_PREVIEW_SAMPLE_LIMIT,
+  getFormatPriorityRank,
+  getEffectiveTimestamp,
+  chooseKeepMemberPath,
+  applyKeepRulesToGroups,
+  buildBulkDeletePreview
 } from '../src/renderer/renderer-duplicates.js';
+import { SettingsStore, getSetting } from '../src/common/settings-store.js';
 import {
   isAddressBarEditable,
   parsePathToSegments,
@@ -521,5 +529,374 @@ describe('Exact Duplicate Detection UI & Smart Folder Integration', () => {
     expect(footerRightPad).toBe(listRightPad + scrollbarWidth);
     expect(footerLeftPad).toBe(listLeftPad);
     expect(layoutCss).toMatch(/\.smart-folder-count\s*\{[^}]*font-variant-numeric:\s*tabular-nums;/);
+  });
+});
+
+describe('Duplicate Keep Rules & Bulk Trash Preview', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    setupBaseDom();
+    delete SettingsStore._cache[DUPLICATE_KEEP_PRIORITY_FOLDERS_KEY];
+    SettingsStore._pendingWrites.delete(DUPLICATE_KEEP_PRIORITY_FOLDERS_KEY);
+    localStorage.clear();
+
+    window.videoServerPort = 43210;
+    window.videoServerToken = 'test-token';
+    window.veloceAPI = {
+      getSmartFolderCounts: vi.fn().mockResolvedValue({}),
+      findExactDuplicates: vi.fn(),
+      cancelDuplicateScan: vi.fn().mockResolvedValue(undefined),
+      onDuplicateScanProgress: vi.fn(),
+      ignoreDuplicateGroup: vi.fn().mockResolvedValue('sig'),
+      trashFile: vi.fn().mockResolvedValue(true),
+      trashFilesBatch: vi.fn().mockResolvedValue([]),
+      trashFilesBatchDetailed: vi.fn().mockResolvedValue({ succeeded: [], failed: [] }),
+      notifyFileRemoved: vi.fn().mockResolvedValue(0),
+      notifyFilesBatch: vi.fn().mockResolvedValue(0),
+      openViewer: vi.fn().mockResolvedValue(undefined),
+      openFolderDialog: vi.fn().mockResolvedValue(null),
+      getThumbnail: vi.fn().mockResolvedValue('http://127.0.0.1:43210/?thumb=generated'),
+      convertFileSrc: vi.fn((p) => `asset://localhost/${encodeURIComponent(p)}`)
+    };
+  });
+
+  afterEach(() => {
+    document.querySelectorAll('.dialog-overlay').forEach((el) => el.remove());
+    delete window.videoServerPort;
+    delete window.videoServerToken;
+    delete SettingsStore._cache[DUPLICATE_KEEP_PRIORITY_FOLDERS_KEY];
+    SettingsStore._pendingWrites.delete(DUPLICATE_KEEP_PRIORITY_FOLDERS_KEY);
+    localStorage.clear();
+  });
+
+  it('chooses 1 file to keep strictly by priority folder > format (PNG > JPEG > other) > oldest (ctime fallback mtime) > path ascending', () => {
+    // 1. 優先フォルダが形式・日付・パス順すべてに優先し、複数指定時は指定順を尊重する
+    // また C:\Keep が C:\KeepBackup に誤一致しないことも確認
+    const folderMembers = [
+      { path: 'C:\\KeepBackup\\a.png', ctime: 100, mtime: 100 },
+      { path: 'D:\\Second\\b.png', ctime: 200, mtime: 200 },
+      { path: 'C:\\Keep\\sub\\z.webp', ctime: 900, mtime: 900 }
+    ];
+    expect(chooseKeepMemberPath(folderMembers, ['C:\\Keep', 'D:\\Second'])).toBe('C:\\Keep\\sub\\z.webp');
+    expect(chooseKeepMemberPath(folderMembers, ['D:\\Second', 'C:\\Keep'])).toBe('D:\\Second\\b.png');
+
+    // 2. 形式優先度: PNG > JPEG (.jpg / .jpeg) > その他
+    expect(getFormatPriorityRank('C:\\a\\img.PNG')).toBe(0);
+    expect(getFormatPriorityRank('C:\\a\\img.jpg')).toBe(1);
+    expect(getFormatPriorityRank('C:\\a\\img.JPEG')).toBe(1);
+    expect(getFormatPriorityRank('C:\\a\\img.webp')).toBe(2);
+
+    const formatMembers = [
+      { path: 'C:\\a\\01.webp', ctime: 100, mtime: 100 },
+      { path: 'C:\\a\\02.jpeg', ctime: 200, mtime: 200 },
+      { path: 'C:\\a\\03.png', ctime: 900, mtime: 900 }
+    ];
+    expect(chooseKeepMemberPath(formatMembers, [])).toBe('C:\\a\\03.png');
+
+    const jpegVsWebp = [
+      { path: 'C:\\a\\01.webp', ctime: 100, mtime: 100 },
+      { path: 'C:\\a\\02.jpg', ctime: 500, mtime: 500 }
+    ];
+    expect(chooseKeepMemberPath(jpegVsWebp, [])).toBe('C:\\a\\02.jpg');
+
+    // 3. 日付最古優先: 作成日時 (ctime) を優先し、取れない場合は更新日時 (mtime) にフォールバック
+    expect(getEffectiveTimestamp({ ctime: 1000, mtime: 5000 })).toBe(1000);
+    expect(getEffectiveTimestamp({ ctime: null, mtime: 2500 })).toBe(2500);
+    expect(getEffectiveTimestamp({ mtime: 3000 })).toBe(3000);
+
+    const dateMembers = [
+      { path: 'C:\\a\\newer_ctime.png', ctime: 5000, mtime: 1000 },
+      { path: 'C:\\z\\older_ctime.png', ctime: 2000, mtime: 9000 }
+    ];
+    expect(chooseKeepMemberPath(dateMembers, [])).toBe('C:\\z\\older_ctime.png');
+
+    const fallbackDateMembers = [
+      { path: 'C:\\a\\has_ctime.png', ctime: 4000, mtime: 4000 },
+      { path: 'C:\\z\\no_ctime_older_mtime.png', ctime: null, mtime: 1500 }
+    ];
+    expect(chooseKeepMemberPath(fallbackDateMembers, [])).toBe('C:\\z\\no_ctime_older_mtime.png');
+
+    // 4. 同点時はパス文字列の昇順で決定的に選ぶ
+    const tieMembers = [
+      { path: 'C:\\DirC\\img.png', ctime: 1000, mtime: 1000 },
+      { path: 'C:\\DirA\\img.png', ctime: 1000, mtime: 1000 },
+      { path: 'C:\\DirB\\img.png', ctime: 1000, mtime: 1000 }
+    ];
+    expect(chooseKeepMemberPath(tieMembers, [])).toBe('C:\\DirA\\img.png');
+  });
+
+  it('excludes ignored groups when applying keep rules across groups', () => {
+    const groups = [
+      {
+        groupSignature: 'sig-active',
+        size: 1000,
+        members: [
+          { path: 'C:\\Keep\\a.png', ctime: 2000, mtime: 2000 },
+          { path: 'C:\\Trash\\b.png', ctime: 1000, mtime: 1000 }
+        ]
+      },
+      {
+        groupSignature: 'sig-flagged-ignored',
+        ignored: true,
+        size: 1000,
+        members: [
+          { path: 'C:\\Keep\\c.png', ctime: 2000, mtime: 2000 },
+          { path: 'C:\\Trash\\d.png', ctime: 1000, mtime: 1000 }
+        ]
+      },
+      {
+        groupSignature: 'sig-in-ignored-set',
+        size: 1000,
+        members: [
+          { path: 'C:\\Keep\\e.png', ctime: 2000, mtime: 2000 },
+          { path: 'C:\\Trash\\f.png', ctime: 1000, mtime: 1000 }
+        ]
+      }
+    ];
+
+    const ignoredSet = new Set(['sig-in-ignored-set']);
+    const marked = applyKeepRulesToGroups(groups, ['C:\\Keep'], ignoredSet);
+
+    expect(Array.from(marked)).toEqual(['C:\\Trash\\b.png']);
+  });
+
+  it('persists priority folders in SettingsStore and allows auto-select with manual override', async () => {
+    window.veloceAPI.findExactDuplicates.mockResolvedValue({
+      scanId: 1,
+      cancelled: false,
+      totalCandidates: 4,
+      hashedCount: 4,
+      cachedCount: 0,
+      skippedMissingCount: 0,
+      ignoredGroupCount: 0,
+      groups: [
+        {
+          groupSignature: 'sig-1',
+          contentHash: 'h1',
+          size: 2048,
+          members: [
+            { path: 'C:\\Other\\a.png', name: 'a.png', size: 2048, mtime: 1000, ctime: 1000, width: 100, height: 100, hasThumbnailCache: false, hashKey: 'k1' },
+            { path: 'C:\\KeepDir\\b.png', name: 'b.png', size: 2048, mtime: 5000, ctime: 5000, width: 100, height: 100, hasThumbnailCache: false, hashKey: 'k2' }
+          ]
+        },
+        {
+          groupSignature: 'sig-2',
+          contentHash: 'h2',
+          size: 4096,
+          members: [
+            { path: 'C:\\Temp\\c.png', name: 'c.png', size: 4096, mtime: 3000, ctime: 3000, width: 100, height: 100, hasThumbnailCache: false, hashKey: 'k3' },
+            { path: 'C:\\Temp\\d.png', name: 'd.png', size: 4096, mtime: 1000, ctime: 1000, width: 100, height: 100, hasThumbnailCache: false, hashKey: 'k4' }
+          ]
+        }
+      ]
+    });
+
+    const pickPriorityFolder = vi.fn().mockResolvedValueOnce('C:\\KeepDir\\');
+    const controller = createDuplicatesController({ pickPriorityFolder });
+    await controller.enter({ rescan: true });
+
+    const view = document.getElementById('duplicates-view');
+
+    // 初期状態は削除対象 0 件のため一括削除ボタンは無効化されていること
+    const bulkBtn = view.querySelector('button[data-action="open-bulk-trash-preview"]');
+    expect(bulkBtn.disabled).toBe(true);
+
+    // 優先フォルダを追加し、既存設定ストレージへ永続化されること
+    const addFolderBtn = view.querySelector('button[data-action="add-priority-folder"]');
+    addFolderBtn.click();
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(controller.getState().priorityFolders).toEqual(['C:\\KeepDir']);
+    expect(JSON.parse(getSetting(DUPLICATE_KEEP_PRIORITY_FOLDERS_KEY, '[]'))).toEqual(['C:\\KeepDir']);
+    expect(view.querySelectorAll('.duplicates-priority-chip')).toHaveLength(1);
+    expect(view.querySelectorAll('[title]')).toHaveLength(0);
+
+    // 別コントローラー生成時に永続化設定が復元されること
+    const secondController = createDuplicatesController();
+    expect(secondController.getState().priorityFolders).toEqual(['C:\\KeepDir']);
+
+    // 「ルールで自動選択」を実行すると、グループ1は KeepDir 側が残り、グループ2は最古の d.png が残ること
+    view.querySelector('button[data-action="auto-select-keep"]').click();
+    const afterAuto = controller.getState().markedForDelete;
+    expect(afterAuto.has('C:\\KeepDir\\b.png')).toBe(false);
+    expect(afterAuto.has('C:\\Other\\a.png')).toBe(true);
+    expect(afterAuto.has('C:\\Temp\\d.png')).toBe(false);
+    expect(afterAuto.has('C:\\Temp\\c.png')).toBe(true);
+    expect(bulkBtn.disabled).toBe(false);
+
+    // 手動で上書き（Other\a.png を残すに戻し、KeepDir\b.png を削除対象へ切り替え）できること
+    const markButtons = Array.from(view.querySelectorAll('button[data-action="toggle-delete-mark"]'));
+    const toggleOtherBtn = markButtons.find((b) => b.dataset.memberPath === 'C:\\Other\\a.png');
+    const toggleKeepBtn = markButtons.find((b) => b.dataset.memberPath === 'C:\\KeepDir\\b.png');
+    toggleOtherBtn.click();
+    toggleKeepBtn.click();
+
+    const afterManual = controller.getState().markedForDelete;
+    expect(afterManual.has('C:\\Other\\a.png')).toBe(false);
+    expect(afterManual.has('C:\\KeepDir\\b.png')).toBe(true);
+    expect(afterManual.has('C:\\Temp\\c.png')).toBe(true);
+
+    // 優先フォルダ削除で設定ストレージも更新されること
+    view.querySelector('button[data-action="remove-priority-folder"]').click();
+    expect(controller.getState().priorityFolders).toEqual([]);
+    expect(JSON.parse(getSetting(DUPLICATE_KEEP_PRIORITY_FOLDERS_KEY, '[]'))).toEqual([]);
+  });
+
+  it('aggregates bulk delete preview counts, reclaimable bytes, and caps sample paths without dumping all paths', () => {
+    const groups = [];
+    const marked = new Set();
+    for (let i = 1; i <= 4; i++) {
+      const members = [
+        { path: `C:\\G${i}\\keep.png`, size: 1024 * i },
+        { path: `C:\\G${i}\\del1.png`, size: 1024 * i },
+        { path: `C:\\G${i}\\del2.png`, size: 1024 * i }
+      ];
+      groups.push({ groupSignature: `sig-${i}`, size: 1024 * i, members });
+      marked.add(`C:\\G${i}\\del1.png`);
+      marked.add(`C:\\G${i}\\del2.png`);
+    }
+
+    const preview = buildBulkDeletePreview(groups, marked);
+    // 4グループ × 各2件削除 = 8ファイル, 容量 = 2*(1024 + 2048 + 3072 + 4096) = 20480
+    expect(preview.fileCount).toBe(8);
+    expect(preview.groupCount).toBe(4);
+    expect(preview.reclaimableBytes).toBe(20480);
+    expect(preview.samplePaths).toHaveLength(BULK_DELETE_PREVIEW_SAMPLE_LIMIT);
+    expect(preview.remainingCount).toBe(8 - BULK_DELETE_PREVIEW_SAMPLE_LIMIT);
+    expect(preview.fullDeleteGroupCount).toBe(0);
+  });
+
+  it('shows preview dialog before bulk trash and deletes nothing when cancelled', async () => {
+    window.veloceAPI.findExactDuplicates.mockResolvedValue({
+      scanId: 1,
+      cancelled: false,
+      totalCandidates: 8,
+      hashedCount: 8,
+      cachedCount: 0,
+      skippedMissingCount: 0,
+      ignoredGroupCount: 0,
+      groups: [
+        {
+          groupSignature: 'sig-a',
+          contentHash: 'ha',
+          size: 1024,
+          members: [
+            { path: 'C:\\A\\keep.png', name: 'keep.png', size: 1024, mtime: 100, ctime: 100, width: 10, height: 10, hasThumbnailCache: false, hashKey: 'ka1' },
+            { path: 'C:\\A\\del1.png', name: 'del1.png', size: 1024, mtime: 200, ctime: 200, width: 10, height: 10, hasThumbnailCache: false, hashKey: 'ka2' },
+            { path: 'C:\\A\\del2.png', name: 'del2.png', size: 1024, mtime: 300, ctime: 300, width: 10, height: 10, hasThumbnailCache: false, hashKey: 'ka3' },
+            { path: 'C:\\A\\del3.png', name: 'del3.png', size: 1024, mtime: 400, ctime: 400, width: 10, height: 10, hasThumbnailCache: false, hashKey: 'ka4' }
+          ]
+        },
+        {
+          groupSignature: 'sig-b',
+          contentHash: 'hb',
+          size: 2048,
+          members: [
+            { path: 'C:\\B\\keep.png', name: 'keep.png', size: 2048, mtime: 100, ctime: 100, width: 10, height: 10, hasThumbnailCache: false, hashKey: 'kb1' },
+            { path: 'C:\\B\\del4.png', name: 'del4.png', size: 2048, mtime: 200, ctime: 200, width: 10, height: 10, hasThumbnailCache: false, hashKey: 'kb2' },
+            { path: 'C:\\B\\del5.png', name: 'del5.png', size: 2048, mtime: 300, ctime: 300, width: 10, height: 10, hasThumbnailCache: false, hashKey: 'kb3' },
+            { path: 'C:\\B\\del6.png', name: 'del6.png', size: 2048, mtime: 400, ctime: 400, width: 10, height: 10, hasThumbnailCache: false, hashKey: 'kb4' }
+          ]
+        }
+      ]
+    });
+
+    const controller = createDuplicatesController();
+    await controller.enter({ rescan: true });
+    controller.autoSelectByKeepRules();
+
+    const bulkPromise = controller.requestBulkTrash();
+
+    // 確認ダイアログが表示され、件数・グループ数・回収可能容量・先頭5件パス＋残余件数が出ていること
+    const overlay = document.querySelector('.dialog-overlay[data-dialog-type="duplicates-bulk-preview"]');
+    expect(overlay).not.toBeNull();
+    expect(overlay.querySelector('[data-preview-stat="file-count"]').textContent).toBe('6 件');
+    expect(overlay.querySelector('[data-preview-stat="group-count"]').textContent).toBe('2 グループ');
+    expect(overlay.querySelector('[data-preview-stat="reclaimable-bytes"]').textContent).toBe('9.0 KB');
+    expect(overlay.querySelectorAll('.duplicates-preview-path-item')).toHaveLength(5);
+    expect(overlay.querySelector('.duplicates-preview-more').textContent).toContain('ほか 1 件');
+
+    // キャンセルをクリック
+    overlay.querySelector('button[data-action="preview-cancel"]').click();
+    const res = await bulkPromise;
+
+    expect(res.cancelled).toBe(true);
+    expect(window.veloceAPI.trashFilesBatchDetailed).not.toHaveBeenCalled();
+    expect(window.veloceAPI.trashFilesBatch).not.toHaveBeenCalled();
+    expect(window.veloceAPI.trashFile).not.toHaveBeenCalled();
+    expect(controller.getState().groups).toHaveLength(2);
+    expect(controller.getState().markedForDelete.size).toBe(6);
+  });
+
+  it('executes bulk trash on confirm, updates groups, and reports failed count and reason on partial failure', async () => {
+    window.veloceAPI.findExactDuplicates.mockResolvedValue({
+      scanId: 1,
+      cancelled: false,
+      totalCandidates: 5,
+      hashedCount: 5,
+      cachedCount: 0,
+      skippedMissingCount: 0,
+      ignoredGroupCount: 0,
+      groups: [
+        {
+          groupSignature: 'sig-1',
+          contentHash: 'h1',
+          size: 1024,
+          members: [
+            { path: 'C:\\G1\\keep.png', name: 'keep.png', size: 1024, mtime: 100, ctime: 100, width: 10, height: 10, hasThumbnailCache: false, hashKey: 'k1' },
+            { path: 'C:\\G1\\del_ok.png', name: 'del_ok.png', size: 1024, mtime: 200, ctime: 200, width: 10, height: 10, hasThumbnailCache: false, hashKey: 'k2' }
+          ]
+        },
+        {
+          groupSignature: 'sig-2',
+          contentHash: 'h2',
+          size: 2048,
+          members: [
+            { path: 'C:\\G2\\keep.png', name: 'keep.png', size: 2048, mtime: 100, ctime: 100, width: 10, height: 10, hasThumbnailCache: false, hashKey: 'k3' },
+            { path: 'C:\\G2\\del_fail.png', name: 'del_fail.png', size: 2048, mtime: 200, ctime: 200, width: 10, height: 10, hasThumbnailCache: false, hashKey: 'k4' }
+          ]
+        }
+      ]
+    });
+
+    window.veloceAPI.trashFilesBatchDetailed.mockResolvedValue({
+      succeeded: ['C:\\G1\\del_ok.png'],
+      failed: [{ path: 'C:\\G2\\del_fail.png', reason: 'アクセスが拒否されました' }]
+    });
+
+    const notifications = [];
+    const onGroupCountChanged = vi.fn();
+    const controller = createDuplicatesController({
+      showNotification: (msg, type) => notifications.push({ msg, type }),
+      onGroupCountChanged
+    });
+    await controller.enter({ rescan: true });
+    controller.autoSelectByKeepRules();
+
+    const bulkPromise = controller.requestBulkTrash();
+    const overlay = document.querySelector('.dialog-overlay[data-dialog-type="duplicates-bulk-preview"]');
+    overlay.querySelector('button[data-action="preview-confirm"]').click();
+    const res = await bulkPromise;
+
+    expect(res.cancelled).toBe(false);
+    expect(window.veloceAPI.trashFilesBatchDetailed).toHaveBeenCalledWith([
+      'C:\\G1\\del_ok.png',
+      'C:\\G2\\del_fail.png'
+    ]);
+    expect(window.veloceAPI.notifyFilesBatch).toHaveBeenCalledWith([], ['C:\\G1\\del_ok.png']);
+
+    // 成功した G1 は残り1件となり解消、失敗した G2 のみ残ること
+    expect(controller.getState().groups).toHaveLength(1);
+    expect(controller.getState().groups[0].groupSignature).toBe('sig-2');
+    expect(onGroupCountChanged).toHaveBeenLastCalledWith(1);
+
+    // 失敗件数と理由が通知および画面内バナーに報告されること
+    expect(notifications.some((n) => n.msg.includes('1 件') && n.msg.includes('アクセスが拒否されました'))).toBe(true);
+    const view = document.getElementById('duplicates-view');
+    const banner = view.querySelector('.duplicates-failure-banner');
+    expect(banner).not.toBeNull();
+    expect(banner.textContent).toContain('1 件の移動に失敗しました');
+    expect(banner.textContent).toContain('C:\\G2\\del_fail.png: アクセスが拒否されました');
+    expect(view.querySelectorAll('[title]')).toHaveLength(0);
   });
 });

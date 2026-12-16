@@ -1378,3 +1378,248 @@ th[data-sort] .sort-arrow.desc {
   border-color: var(--accent-hover);
   color: var(--text-light);
 }
+
+/* --- 重複検出 keep ルール設定・一括操作バー --- */
+.duplicates-rules-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--panel-bg);
+  border-left: 1px solid var(--border-color);
+  border-right: 1px solid var(--border-color);
+  border-bottom: 1px solid var(--border-color);
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.duplicates-rules-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.duplicates-rule-hint {
+  font-size: var(--font-size-xs);
+  color: var(--text-color);
+  opacity: 0.85;
+}
+
+.duplicates-bulk-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.duplicate-auto-select-btn {
+  border-color: var(--accent-color);
+  background: var(--accent-subtle);
+  color: var(--text-light);
+}
+
+.duplicate-auto-select-btn:hover:not(:disabled) {
+  background: var(--accent-hover-tint);
+  border-color: var(--accent-hover);
+}
+
+.duplicate-bulk-trash-btn:not(:disabled) {
+  border-color: var(--danger-red-translucent);
+  color: var(--danger-red);
+}
+
+.duplicate-bulk-trash-btn:hover:not(:disabled) {
+  background: rgba(var(--danger-rgb), 0.2);
+  border-color: var(--danger-red);
+  color: var(--danger-red);
+}
+
+.duplicates-priority-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.duplicates-priority-label {
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  color: var(--text-light);
+  white-space: nowrap;
+}
+
+.duplicates-priority-list {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+}
+
+.duplicates-priority-empty {
+  font-size: var(--font-size-xs);
+  color: var(--text-color);
+  opacity: 0.7;
+}
+
+.duplicates-priority-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 360px;
+  padding: 2px 6px 2px 4px;
+  border-radius: var(--radius-xs);
+  background: var(--sunken-bg);
+  border: 1px solid var(--border-color);
+  font-size: var(--font-size-xs);
+  color: var(--text-light);
+}
+
+.duplicates-priority-rank {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: var(--radius-xs);
+  background: var(--accent-active-tint);
+  color: var(--text-light);
+  font-size: 11px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.duplicates-priority-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.duplicates-priority-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-color);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.duplicates-priority-remove:hover {
+  background: rgba(var(--danger-rgb), 0.2);
+  color: var(--danger-red);
+}
+
+.duplicate-member-row.marked-for-delete {
+  background: rgba(var(--danger-rgb), 0.08);
+}
+
+.duplicate-member-row.marked-for-delete:hover {
+  background: rgba(var(--danger-rgb), 0.14);
+}
+
+.duplicate-member-row.selected.marked-for-delete {
+  background: rgba(var(--danger-rgb), 0.18);
+}
+
+.duplicate-mark-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 82px;
+  padding: 5px 8px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-color);
+  background: var(--sunken-bg);
+  color: var(--text-color);
+  font-size: var(--font-size-xs);
+  font-family: inherit;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.15s var(--transition-fast), border-color 0.15s var(--transition-fast), color 0.15s var(--transition-fast);
+}
+
+.duplicate-mark-toggle:hover {
+  border-color: var(--accent-hover);
+  color: var(--text-light);
+}
+
+.duplicate-mark-toggle.is-marked {
+  background: rgba(var(--danger-rgb), 0.2);
+  border-color: var(--danger-red);
+  color: var(--danger-red);
+  font-weight: 600;
+}
+
+.duplicate-mark-label {
+  white-space: nowrap;
+}
+
+.duplicates-failure-banner {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--danger-red);
+  background: rgba(var(--danger-rgb), 0.12);
+  color: var(--text-light);
+}
+
+.duplicates-failure-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.duplicates-failure-heading {
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  color: var(--danger-red);
+}
+
+.duplicates-failure-dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-color);
+  cursor: pointer;
+}
+
+.duplicates-failure-dismiss:hover {
+  background: rgba(var(--overlay-rgb), 0.12);
+  color: var(--text-light);
+}
+
+.duplicates-failure-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: var(--font-size-xs);
+  color: var(--text-color);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.duplicates-failure-item {
+  word-break: break-all;
+}
+
+.duplicates-failure-more {
+  margin-top: 6px;
+  font-size: var(--font-size-xs);
+  color: var(--text-color);
+  opacity: 0.85;
+}

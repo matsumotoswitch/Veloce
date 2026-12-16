@@ -1487,3 +1487,97 @@ input[type="range"]:active~.slider-tooltip {
   align-items: center;
   justify-content: center;
 }
+
+/* --- 重複ファイル一括削除プレビューダイアログ --- */
+.duplicates-bulk-preview-dialog {
+  width: 540px;
+  max-width: calc(100vw - 32px);
+}
+
+.duplicates-preview-lead {
+  font-size: var(--font-size-sm);
+  color: var(--text-color);
+  margin-bottom: 14px;
+  line-height: 1.5;
+}
+
+.duplicates-preview-stats {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.duplicates-preview-stat {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--sunken-bg);
+  border: 1px solid var(--border-color);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.duplicates-preview-stat-label {
+  font-size: var(--font-size-xs);
+  color: var(--text-color);
+  opacity: 0.8;
+}
+
+.duplicates-preview-stat-value {
+  font-size: var(--font-size-base);
+  font-weight: 600;
+  color: var(--text-light);
+}
+
+.duplicates-preview-warning {
+  margin-bottom: 14px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--glow-gold);
+  background: rgba(var(--glow-gold-rgb), 0.12);
+  color: var(--text-light);
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+}
+
+.duplicates-preview-paths-section {
+  margin-bottom: 16px;
+}
+
+.duplicates-preview-paths-heading {
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  color: var(--text-light);
+  margin-bottom: 6px;
+}
+
+.duplicates-preview-path-list {
+  margin: 0;
+  padding: 8px 10px;
+  list-style: none;
+  border-radius: var(--radius-sm);
+  background: var(--sunken-bg);
+  border: 1px solid var(--border-color);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.duplicates-preview-path-item {
+  font-size: var(--font-size-xs);
+  font-family: var(--font-family-mono);
+  color: var(--text-color);
+  word-break: break-all;
+  line-height: 1.4;
+}
+
+.duplicates-preview-more {
+  margin-top: 6px;
+  font-size: var(--font-size-xs);
+  color: var(--text-color);
+  opacity: 0.85;
+  text-align: right;
+}

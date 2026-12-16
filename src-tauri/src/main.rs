@@ -2798,27 +2798,65 @@ async fn trash_file(state: tauri::State<'_, AppState>, file_path: String) -> Res
     Ok(result)
 }
 
-/// 複数ファイルをゴミ箱へ一括移動する（同期処理）。
-/// trash::delete_all を優先実行し、失敗時は存在するファイルのみ個別にフォールバックして成功したパス一覧を返す。
-fn trash_files_blocking(paths: Vec<String>) -> Vec<String> {
+/// ゴミ箱一括移動で失敗した個別ファイルと理由。
+#[derive(Clone, serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrashFailureItem {
+    pub path: String,
+    pub reason: String,
+}
+
+/// 複数ファイルのゴミ箱一括移動の詳細結果（成功パス一覧および失敗項目一覧）。
+#[derive(Clone, serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrashBatchDetailedResult {
+    pub succeeded: Vec<String>,
+    pub failed: Vec<TrashFailureItem>,
+}
+
+/// 複数ファイルをゴミ箱へ一括移動し、成功一覧と失敗理由一覧を返す（同期処理）。
+/// trash::delete_all を優先実行し、失敗時は個別にフォールバックして成否および理由を記録する。
+fn trash_files_blocking_detailed(paths: Vec<String>) -> TrashBatchDetailedResult {
     if paths.is_empty() {
-        return Vec::new();
+        return TrashBatchDetailedResult {
+            succeeded: Vec::new(),
+            failed: Vec::new(),
+        };
     }
 
     if trash::delete_all(&paths).is_ok() {
-        paths
+        TrashBatchDetailedResult {
+            succeeded: paths,
+            failed: Vec::new(),
+        }
     } else {
-        let mut ok_paths = Vec::new();
+        let mut succeeded = Vec::new();
+        let mut failed = Vec::new();
         for p in paths {
             let path_obj = std::path::Path::new(&p);
-            if path_obj.exists() {
-                if trash::delete(&p).is_ok() {
-                    ok_paths.push(p);
-                }
+            if !path_obj.exists() {
+                failed.push(TrashFailureItem {
+                    path: p,
+                    reason: "ファイルが見つかりません".to_string(),
+                });
+                continue;
+            }
+            match trash::delete(&p) {
+                Ok(()) => succeeded.push(p),
+                Err(err) => failed.push(TrashFailureItem {
+                    path: p,
+                    reason: err.to_string(),
+                }),
             }
         }
-        ok_paths
+        TrashBatchDetailedResult { succeeded, failed }
     }
+}
+
+/// 複数ファイルをゴミ箱へ一括移動する（同期処理）。
+/// trash::delete_all を優先実行し、失敗時は存在するファイルのみ個別にフォールバックして成功したパス一覧を返す。
+fn trash_files_blocking(paths: Vec<String>) -> Vec<String> {
+    trash_files_blocking_detailed(paths).succeeded
 }
 
 /// ゴミ箱移動に成功したパスの DB（ratings, cache）およびメモリ内 ratings を一括でパージする
@@ -2865,6 +2903,23 @@ pub(crate) fn trash_files_batch_inner(state: &AppState, paths: Vec<String>) -> R
     Ok(succeeded)
 }
 
+/// 複数ファイルを一括でゴミ箱へ移動し、成功パス一覧と失敗ファイル別の理由を返す内部実装。
+pub(crate) fn trash_files_batch_detailed_inner(
+    state: &AppState,
+    paths: Vec<String>,
+) -> Result<TrashBatchDetailedResult, String> {
+    if paths.is_empty() {
+        return Ok(TrashBatchDetailedResult {
+            succeeded: Vec::new(),
+            failed: Vec::new(),
+        });
+    }
+
+    let result = trash_files_blocking_detailed(paths);
+    purge_trashed_files_from_db_and_state(state, &result.succeeded);
+    Ok(result)
+}
+
 #[tauri::command]
 async fn trash_files_batch(app: tauri::AppHandle, paths: Vec<String>) -> Result<Vec<String>, String> {
     if paths.is_empty() {
@@ -2874,6 +2929,27 @@ async fn trash_files_batch(app: tauri::AppHandle, paths: Vec<String>) -> Result<
     tokio::task::spawn_blocking(move || {
         let state = app.state::<AppState>();
         trash_files_batch_inner(&state, paths)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 複数ファイルをゴミ箱へ一括移動し、成功一覧および失敗ファイルごとの件数・理由を返す Tauri コマンド。
+#[tauri::command]
+async fn trash_files_batch_detailed(
+    app: tauri::AppHandle,
+    paths: Vec<String>,
+) -> Result<TrashBatchDetailedResult, String> {
+    if paths.is_empty() {
+        return Ok(TrashBatchDetailedResult {
+            succeeded: Vec::new(),
+            failed: Vec::new(),
+        });
+    }
+
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        trash_files_batch_detailed_inner(&state, paths)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -5424,6 +5500,7 @@ fn main() {
             arrange_viewers,
             trash_file,
             trash_files_batch,
+            trash_files_batch_detailed,
             trash_folder,
             copy_image_to_clipboard,
             get_license_text,
@@ -9851,6 +9928,53 @@ mod viewer_tests {
         // 空リストの呼び出し
         let empty_result = trash_files_batch_inner(&state, Vec::new()).unwrap();
         assert!(empty_result.is_empty());
+    }
+
+    #[test]
+    fn test_trash_files_batch_detailed_reports_succeeded_and_failure_reasons() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path();
+
+        let existing = root.join("exists.txt");
+        let missing = root.join("not_found.txt");
+        std::fs::write(&existing, b"hello").unwrap();
+
+        let existing_str = existing.to_string_lossy().to_string();
+        let missing_str = missing.to_string_lossy().to_string();
+
+        let state = create_test_app_state(&root.to_string_lossy());
+        {
+            let conn = state.db_conn.get().unwrap();
+            conn.execute("INSERT INTO cache (hash_key, path) VALUES ('hd1', ?1)", rusqlite::params![&existing_str]).unwrap();
+        }
+
+        let res = trash_files_batch_detailed_inner(
+            &state,
+            vec![existing_str.clone(), missing_str.clone()],
+        )
+        .unwrap();
+
+        assert_eq!(res.succeeded, vec![existing_str.clone()]);
+        assert_eq!(res.failed.len(), 1);
+        assert_eq!(res.failed[0].path, missing_str);
+        assert!(!res.failed[0].reason.is_empty());
+        assert!(!existing.exists());
+
+        {
+            let conn = state.db_conn.get().unwrap();
+            let c_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM cache WHERE path = ?1",
+                    rusqlite::params![&existing_str],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(c_count, 0);
+        }
+
+        let empty_res = trash_files_batch_detailed_inner(&state, Vec::new()).unwrap();
+        assert!(empty_res.succeeded.is_empty());
+        assert!(empty_res.failed.is_empty());
     }
 
     #[test]
