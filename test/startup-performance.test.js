@@ -38,4 +38,30 @@ describe('Startup Performance & Non-blocking Initialization Architecture', () =>
     expect(spawnBlock[0]).toContain('.visible(false)');
     expect(spawnBlock[0]).not.toContain('.transparent(true)');
   });
+
+  it('parallelizes video server info with SettingsStore.init and defers non-critical startup work after loadDirectory', () => {
+    const rendererJs = fs.readFileSync(path.join(rootDir, 'src', 'renderer', 'renderer.js'), 'utf-8');
+    const domReadyStart = rendererJs.indexOf("window.addEventListener('DOMContentLoaded'");
+    expect(domReadyStart).toBeGreaterThan(-1);
+    const domReady = rendererJs.slice(domReadyStart);
+
+    const portPromiseIdx = domReady.indexOf('const videoServerPortPromise =');
+    const tokenPromiseIdx = domReady.indexOf('const videoServerTokenPromise =');
+    const settingsInitIdx = domReady.indexOf('await window.SettingsStore.init(window.veloceAPI)');
+    const loadDirIdx = domReady.indexOf('window.veloceAPI.loadDirectory(currentTab.path)');
+    const deferredFnIdx = domReady.indexOf('const runDeferredStartupInit = async () =>');
+    const refreshTreeIdx = domReady.indexOf('await refreshTree()');
+    const getAllRatingsIdx = domReady.indexOf('await window.veloceAPI.getAllRatings()');
+
+    // SettingsStore.init と並列に port / token IPC が開始されること
+    expect(portPromiseIdx).toBeGreaterThan(-1);
+    expect(tokenPromiseIdx).toBeGreaterThan(portPromiseIdx);
+    expect(settingsInitIdx).toBeGreaterThan(tokenPromiseIdx);
+
+    // 初期 loadDirectory 発行後に遅延初期化ブロックへ refreshTree / getAllRatings が配置されていること
+    expect(loadDirIdx).toBeGreaterThan(settingsInitIdx);
+    expect(deferredFnIdx).toBeGreaterThan(loadDirIdx);
+    expect(refreshTreeIdx).toBeGreaterThan(deferredFnIdx);
+    expect(getAllRatingsIdx).toBeGreaterThan(deferredFnIdx);
+  });
 });

@@ -256,6 +256,7 @@ window.veloceAPI = {
   },
   saveThumbnail: (filePath, b64Data) => invoke('save_thumbnail', { filePath, b64Data }),
   generateThumbnailBatch: (filePaths) => invoke('generate_thumbnail_batch', { filePaths }),
+  generateBackgroundThumbnailBatch: (filePaths) => invoke('generate_thumbnail_batch', { filePaths, priority: 'background' }),
   readBinaryFile: (filePath) => window.__TAURI__.fs.readBinaryFile(filePath),
   /**
    * 画像ファイルからプロンプトなどのメタデータを解析します。

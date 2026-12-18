@@ -58,6 +58,36 @@ pub(crate) fn is_listed_media_extension(ext_lower: &str) -> bool {
 
 
 
+/// 旧 `db_lookup` 用カバリングインデックス名（`searchable_*` 全文を含み 4KB インデックスの `maxLocal` を超過するため v3 で廃止）。
+const CACHE_LOOKUP_COVER_INDEX_V1_NAME: &str = "idx_cache_lookup_cover_v1";
+
+/// `load_directory` の `apply_cached_metadata_to_files_core` で使用する幅狭カバリングインデックス名。
+/// `thumbnail BLOB` / `metadata TEXT` に加え長文の `searchable_*` 列も含めないことで、
+/// 4KB インデックスページのオーバーフローと B-tree 分岐ノード肥大化を回避する。
+pub(crate) const CACHE_LOOKUP_COVER_INDEX_NAME: &str = "idx_cache_lookup_cover_v2";
+
+/// `idx_cache_lookup_cover_v2` の作成 DDL（`ALTER TABLE` による末尾列追加後に実行すること）。
+pub(crate) const CREATE_CACHE_LOOKUP_COVER_INDEX_SQL: &str =
+    "CREATE INDEX IF NOT EXISTS idx_cache_lookup_cover_v2 ON cache (hash_key, (thumbnail IS NOT NULL), (metadata IS NOT NULL), width, height, metadata_source, (IFNULL(searchable_prompt, '') != ''))";
+
+/// `apply_cached_metadata_to_files_core` の `IN (...)` 1 チャンクあたりの最大件数。
+const CACHE_LOOKUP_CHUNK_SIZE: usize = 900;
+
+/// バックグラウンド DB マイグレーション（`CREATE INDEX` 等）が現在実行中かを示すフラグ。
+static DB_MIGRATION_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn is_db_migration_running() -> bool {
+    DB_MIGRATION_RUNNING.load(std::sync::atomic::Ordering::Acquire)
+}
+
+struct AtomicFlagResetGuard(&'static std::sync::atomic::AtomicBool);
+
+impl Drop for AtomicFlagResetGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// `cache` / `ratings` テーブルとインデックスの起動時 DDL を適用する。
 /// 冗長な旧インデックス（`idx_cache_mtime` / `idx_cache_smart_cover_mtime` / `idx_cache_smart_cover` / `idx_cache_smart_cover_v2`）を除去し、
 /// カバリングインデックス（`idx_cache_smart_cover_mtime_v3` / `idx_cache_smart_cover_path_v3`）を維持する。
@@ -126,6 +156,19 @@ pub(crate) fn init_cache_schema_ddl(conn: &rusqlite::Connection) -> Result<(), S
     conn.execute("CREATE INDEX IF NOT EXISTS idx_cache_size ON cache (size)", []).map_err(|e| e.to_string())?;
     conn.execute("CREATE INDEX IF NOT EXISTS idx_cache_content_hash ON cache (content_hash)", []).map_err(|e| e.to_string())?;
     let _ = conn.execute("CREATE INDEX IF NOT EXISTS idx_dup_ignored_mode_sig ON dup_ignored (mode, group_signature)", []);
+    // 新規・空 DB では db_lookup 用幅狭カバリングインデックスを即時作成する（0 行のため遅延なし）。
+    // 既存データを持つ DB では起動時ブロックを避けるため、init_db() のバックグラウンド移行（v2 -> v3）で構築する。
+    let is_cache_empty: bool = conn
+        .query_row("SELECT NOT EXISTS(SELECT 1 FROM cache)", [], |row| row.get(0))
+        .unwrap_or(false);
+    if is_cache_empty {
+        conn.execute(CREATE_CACHE_LOOKUP_COVER_INDEX_SQL, [])
+            .map_err(|e| e.to_string())?;
+        let _ = conn.execute(
+            &format!("DROP INDEX IF EXISTS {}", CACHE_LOOKUP_COVER_INDEX_V1_NAME),
+            [],
+        );
+    }
     // 過去の古い形式の metadata_source の再解析・修正は、起動時のフルテーブルスキャン（数秒のブロッキング）を
     // 回避するため、ファイルアクセス時のオンデマンド自己修復（get_full_metadata_for_path_with_stat_inner）に委譲する。
 
@@ -234,13 +277,38 @@ fn init_db() -> Result<r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>, String>
     if user_version < CURRENT_CACHE_DB_VERSION {
         let pool_clone = pool.clone();
         std::thread::spawn(move || {
-            // 起動直後のディレクトリ読み込み等のI/Oと競合しないよう、バックグラウンド処理を数秒遅延させる
+            // 起動直後のディレクトリ読み込み・表示中サムネイル生成と競合しないよう、
+            // 5 秒待機後に表処理が落ち着くまで（最大 60 秒）待ってからマイグレーションを実行する。
             std::thread::sleep(std::time::Duration::from_secs(5));
+            let wait_start = std::time::Instant::now();
+            while (dir_load_active_count() > 0 || viewport_thumbnail_active_count() > 0)
+                && wait_start.elapsed() < std::time::Duration::from_secs(60)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
 
             if let Ok(mut bg_conn) = pool_clone.get() {
-                let _ = migrate_cache_db(&mut bg_conn);
+                DB_MIGRATION_RUNNING.store(true, std::sync::atomic::Ordering::Release);
+                let _running_guard = AtomicFlagResetGuard(&DB_MIGRATION_RUNNING);
                 #[cfg(debug_assertions)]
-                println!("Migration completed. user_version set to {}.", CURRENT_CACHE_DB_VERSION);
+                let t_mig = std::time::Instant::now();
+                let res = migrate_cache_db(&mut bg_conn);
+                match res {
+                    Ok(migrated) => {
+                        #[cfg(debug_assertions)]
+                        println!(
+                            "Migration completed (migrated={}). user_version set to {} in {:.1}ms.",
+                            migrated,
+                            CURRENT_CACHE_DB_VERSION,
+                            t_mig.elapsed().as_secs_f64() * 1000.0
+                        );
+                        #[cfg(not(debug_assertions))]
+                        let _ = migrated;
+                    }
+                    Err(e) => {
+                        eprintln!("[Veloce: ERROR] migrate_cache_db failed: {}", e);
+                    }
+                }
             }
         });
     }
@@ -284,71 +352,108 @@ pub(crate) fn repair_orphan_cache_fts_rows(conn: &rusqlite::Connection) -> Resul
 /// 【マイグレーション履歴とバージョン管理の前提】
 /// バージョン 1 は「新規作成された DB」と「過去の古い DB からバックフィルが完了した DB」の双方が到達するため、
 /// `user_version = 1` 自体は補完処理が実際に実行されたことの証明にはならない（補完クエリが冪等であるため実害はない）。
-/// したがって、今後の新規マイグレーションは必ずバージョン 2 以降からインクリメントして定義すること。
-pub const CURRENT_CACHE_DB_VERSION: u32 = 1;
+/// したがって、移行ラダーはバージョン 2 以降から段階的にインクリメントして定義する。
+/// - v0 -> v1: レガシーデータ補完（`width`, `height`, `path`, `searchable_*`）および `cache_fts` バックフィル
+/// - v1 -> v2: 旧 `idx_cache_lookup_cover_v1`（v3 で幅狭版に置き換え済みのため新規構築を省いて通過）
+/// - v2 -> v3: 幅狭カバリングインデックス `idx_cache_lookup_cover_v2` 作成および旧 `idx_cache_lookup_cover_v1` 削除
+pub const CURRENT_CACHE_DB_VERSION: u32 = 3;
 
-/// 起動時マイグレーション処理（レガシーデータ補完、FTSバックフィル）を実行する。
+/// 起動時マイグレーション処理（`user_version` に基づく段階的移行ラダー）を実行する。
 /// すでに `PRAGMA user_version >= CURRENT_CACHE_DB_VERSION` の場合は即座に早期リターン（Ok(false)）し、
-/// テーブル走査・ロック競合を回避する。マイグレーションを実行した場合は `PRAGMA user_version = 1` を記録して Ok(true) を返す。
+/// テーブル走査・ロック競合を回避する。各ステップ完了ごとに `PRAGMA user_version` を更新し、
+/// 1 つ以上のステップを実行した場合は Ok(true) を返す。
 pub fn migrate_cache_db(conn: &mut rusqlite::Connection) -> Result<bool, rusqlite::Error> {
-    let current_version: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let mut current_version: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if current_version >= CURRENT_CACHE_DB_VERSION {
         return Ok(false);
     }
 
-    // 既存データのバックフィル (width, height, path)
-    let _ = conn.execute(
-        "UPDATE cache SET width = CAST(json_extract(metadata, '$.width') AS INTEGER), height = CAST(json_extract(metadata, '$.height') AS INTEGER), path = json_extract(metadata, '$.path') WHERE path = '' OR path IS NULL",
-        [],
-    );
-
-    // カラムのマイグレーション (searchable_*)
-    let has_unmigrated = conn.query_row(
-        "SELECT 1 FROM cache WHERE searchable_prompt = '' AND metadata IS NOT NULL AND metadata != '' LIMIT 1",
-        [],
-        |_| Ok(()),
-    ).is_ok();
-
-    if has_unmigrated {
-        let mut rows_to_update = Vec::new();
-        if let Ok(mut stmt) = conn.prepare("SELECT hash_key, metadata FROM cache WHERE searchable_prompt = '' AND metadata IS NOT NULL AND metadata != ''") {
-            if let Ok(mut rows) = stmt.query([]) {
-                while let Ok(Some(row)) = rows.next() {
-                    let hash_key: String = row.get(0).unwrap_or_default();
-                    let metadata_str: String = row.get(1).unwrap_or_default();
-                    if let Ok(meta) = serde_json::from_str::<FullMetadata>(&metadata_str) {
-                        let (sp, snp, ss) = extract_searchable_strings(&meta);
-                        rows_to_update.push((hash_key, sp, snp, ss));
-                    }
-                }
-            }
-        }
-
-        if !rows_to_update.is_empty() {
-            if let Ok(tx) = conn.transaction() {
-                if let Ok(mut update_stmt) = tx.prepare("UPDATE cache SET searchable_prompt = ?, searchable_negative_prompt = ?, searchable_source = ? WHERE hash_key = ?") {
-                    for (hk, sp, snp, ss) in rows_to_update {
-                        let _ = update_stmt.execute(rusqlite::params![sp, snp, ss, hk]);
-                    }
-                }
-                let _ = tx.commit();
-            }
-        }
-    }
-
-    // FTSバックフィル（孤立行を除去してから不足分を同期）
-    let fts_count: i64 = conn.query_row("SELECT count(*) FROM cache_fts", [], |row| row.get(0)).unwrap_or(0);
-    let cache_count: i64 = conn.query_row("SELECT count(*) FROM cache", [], |row| row.get(0)).unwrap_or(0);
-    if fts_count != cache_count {
-        let _ = conn.execute("DELETE FROM cache_fts WHERE rowid NOT IN (SELECT rowid FROM cache)", []);
+    // v0 -> v1: 既存データ補完および FTS バックフィル（既存の user_version = 1 DB では再実行しない）
+    if current_version < 1 {
+        // 既存データのバックフィル (width, height, path)
         let _ = conn.execute(
-            "INSERT OR REPLACE INTO cache_fts(rowid, hash_key, searchable_prompt, searchable_negative_prompt, searchable_source)
-             SELECT rowid, hash_key, searchable_prompt, searchable_negative_prompt, searchable_source FROM cache",
+            "UPDATE cache SET width = CAST(json_extract(metadata, '$.width') AS INTEGER), height = CAST(json_extract(metadata, '$.height') AS INTEGER), path = json_extract(metadata, '$.path') WHERE path = '' OR path IS NULL",
             [],
         );
+
+        // カラムのマイグレーション (searchable_*)
+        let has_unmigrated = conn.query_row(
+            "SELECT 1 FROM cache WHERE searchable_prompt = '' AND metadata IS NOT NULL AND metadata != '' LIMIT 1",
+            [],
+            |_| Ok(()),
+        ).is_ok();
+
+        if has_unmigrated {
+            let mut rows_to_update = Vec::new();
+            if let Ok(mut stmt) = conn.prepare("SELECT hash_key, metadata FROM cache WHERE searchable_prompt = '' AND metadata IS NOT NULL AND metadata != ''") {
+                if let Ok(mut rows) = stmt.query([]) {
+                    while let Ok(Some(row)) = rows.next() {
+                        let hash_key: String = row.get(0).unwrap_or_default();
+                        let metadata_str: String = row.get(1).unwrap_or_default();
+                        if let Ok(meta) = serde_json::from_str::<FullMetadata>(&metadata_str) {
+                            let (sp, snp, ss) = extract_searchable_strings(&meta);
+                            rows_to_update.push((hash_key, sp, snp, ss));
+                        }
+                    }
+                }
+            }
+
+            if !rows_to_update.is_empty() {
+                if let Ok(tx) = conn.transaction() {
+                    if let Ok(mut update_stmt) = tx.prepare("UPDATE cache SET searchable_prompt = ?, searchable_negative_prompt = ?, searchable_source = ? WHERE hash_key = ?") {
+                        for (hk, sp, snp, ss) in rows_to_update {
+                            let _ = update_stmt.execute(rusqlite::params![sp, snp, ss, hk]);
+                        }
+                    }
+                    let _ = tx.commit();
+                }
+            }
+        }
+
+        // FTSバックフィル（孤立行を除去してから不足分を同期）
+        let fts_count: i64 = conn.query_row("SELECT count(*) FROM cache_fts", [], |row| row.get(0)).unwrap_or(0);
+        let cache_count: i64 = conn.query_row("SELECT count(*) FROM cache", [], |row| row.get(0)).unwrap_or(0);
+        if fts_count != cache_count {
+            let _ = conn.execute("DELETE FROM cache_fts WHERE rowid NOT IN (SELECT rowid FROM cache)", []);
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO cache_fts(rowid, hash_key, searchable_prompt, searchable_negative_prompt, searchable_source)
+                 SELECT rowid, hash_key, searchable_prompt, searchable_negative_prompt, searchable_source FROM cache",
+                [],
+            );
+        }
+
+        conn.execute("PRAGMA user_version = 1", [])?;
+        current_version = 1;
     }
 
-    conn.execute(&format!("PRAGMA user_version = {}", CURRENT_CACHE_DB_VERSION), [])?;
+    // v1 -> v2: 旧 idx_cache_lookup_cover_v1 は v3 の幅狭インデックスへ置き換えられたため、
+    // 未移行の v1 DB で不要なインデックスを一度構築して即削除する二重走査を避けてバージョンを進める。
+    if current_version < 2 {
+        conn.execute("PRAGMA user_version = 2", [])?;
+        current_version = 2;
+    }
+
+    // v2 -> v3: 幅狭カバリングインデックス（idx_cache_lookup_cover_v2）を作成し旧 v1 インデックスを削除する。
+    // `cache` テーブル自体が存在しない軽量テスト用空 DB ではスキップし、
+    // 実テーブルが存在する場合は失敗時にエラーを返して `user_version` を 2 のまま保持し次回再試行させる。
+    if current_version < 3 {
+        let has_cache_table: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cache')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
+        if has_cache_table {
+            conn.execute(CREATE_CACHE_LOOKUP_COVER_INDEX_SQL, [])?;
+            conn.execute(
+                &format!("DROP INDEX IF EXISTS {}", CACHE_LOOKUP_COVER_INDEX_V1_NAME),
+                [],
+            )?;
+        }
+        conn.execute("PRAGMA user_version = 3", [])?;
+    }
+
     Ok(true)
 }
 
@@ -492,9 +597,14 @@ async fn get_subfolders(dir_path: String) -> Result<Vec<models::SubfolderItem>, 
         .map_err(|e| e.to_string())?
 }
 
+/// Rayon 並列処理へ切り替える最小件数閾値。
+/// 空フォルダや少数（256 件以下）の走査・ソート・フィルタはグローバルプール投入の同期待ちを避け同期処理する。
+const PARALLEL_WORK_THRESHOLD: usize = 256;
+
 /// 指定ディレクトリ直下のメディアファイルを `std::fs::read_dir` + `rayon` で並列収集する。
 /// Windows では `DirEntry::file_type()` と `DirEntry::metadata()` が列挙時の `WIN32_FIND_DATA` を
 /// そのまま参照するため、通常ファイルに対する追加の stat システムコールを発行せずにメタデータを取得できる。
+/// 遅延中の背景メタデータ解析完了前でもファイル名検索が機能するよう、`unified_search_text` はファイル名小文字で初期化する。
 pub(crate) fn scan_directory_media_entries(dir_path: &str) -> Vec<std::sync::Arc<ImageFile>> {
     use rayon::prelude::*;
 
@@ -503,67 +613,70 @@ pub(crate) fn scan_directory_media_entries(dir_path: &str) -> Vec<std::sync::Arc
         Err(_) => Vec::new(),
     };
 
-    target_entries
-        .into_par_iter()
-        .filter_map(|entry| {
-            let file_name_os = entry.file_name();
-            // 1. 拡張子を先に判定して非対象ファイルを即時除外（不要な file_type / metadata 処理を抑制）
-            let ext = std::path::Path::new(&file_name_os)
-                .extension()
-                .and_then(|s| s.to_str())?;
-            let ext_lower = ext.to_lowercase();
-            if !is_listed_media_extension(&ext_lower) {
-                return None;
-            }
+    let map_entry = |entry: std::fs::DirEntry| -> Option<std::sync::Arc<ImageFile>> {
+        let file_name_os = entry.file_name();
+        // 1. 拡張子を先に判定して非対象ファイルを即時除外（不要な file_type / metadata 処理を抑制）
+        let ext = std::path::Path::new(&file_name_os)
+            .extension()
+            .and_then(|s| s.to_str())?;
+        let ext_lower = ext.to_lowercase();
+        if !is_listed_media_extension(&ext_lower) {
+            return None;
+        }
 
-            // 2. DirEntry::file_type() で種別判定し、シンボリックリンクの場合のみリンク先確認へフォールバック
-            let file_type = entry.file_type().ok()?;
-            let p = entry.path();
-            if !(file_type.is_file() || (file_type.is_symlink() && p.is_file())) {
-                return None;
-            }
+        // 2. DirEntry::file_type() で種別判定し、シンボリックリンクの場合のみリンク先確認へフォールバック
+        let file_type = entry.file_type().ok()?;
+        let p = entry.path();
+        if !(file_type.is_file() || (file_type.is_symlink() && p.is_file())) {
+            return None;
+        }
 
-            // 3. 対象メディアファイルに対してのみメタデータ（サイズ・日時）を列挙データから取得
-            let metadata = entry.metadata().ok()?;
-            let size = metadata.len();
-            let mtime = metadata
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            let ctime = metadata
-                .created()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
+        // 3. 対象メディアファイルに対してのみメタデータ（サイズ・日時）を列挙データから取得
+        let metadata = entry.metadata().ok()?;
+        let size = metadata.len();
+        let mtime = metadata
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let ctime = metadata
+            .created()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
 
-            let file_name = file_name_os.to_string_lossy().into_owned();
-            let full_path = p.to_string_lossy().into_owned();
-            let clean_path = full_path.replace("\\\\?\\", "");
+        let file_name = file_name_os.to_string_lossy().into_owned();
+        let unified_search_text = file_name.to_lowercase();
+        let full_path = p.to_string_lossy().into_owned();
+        let clean_path = full_path.replace("\\\\?\\", "");
 
-            Some(ImageFile {
-                name: file_name,
-                ext: format_compact!(".{}", ext_lower),
-                path: clean_path,
-                size,
-                mtime,
-                ctime,
-                has_thumbnail_cache: false,
-                width: 0,
-                height: 0,
-                prompt: String::new(),
-                negative_prompt: String::new(),
-                source: String::new(),
-                meta_loaded: false,
-                search_text: String::new(),
-                unified_search_text: String::new(),
-                hash_key: CompactString::default(),
-            })
-        })
-        .map(std::sync::Arc::new)
-        .collect()
+        Some(std::sync::Arc::new(ImageFile {
+            name: file_name,
+            ext: format_compact!(".{}", ext_lower),
+            path: clean_path,
+            size,
+            mtime,
+            ctime,
+            has_thumbnail_cache: false,
+            width: 0,
+            height: 0,
+            prompt: String::new(),
+            negative_prompt: String::new(),
+            source: String::new(),
+            meta_loaded: false,
+            search_text: String::new(),
+            unified_search_text,
+            hash_key: CompactString::default(),
+        }))
+    };
+
+    if target_entries.len() <= PARALLEL_WORK_THRESHOLD {
+        target_entries.into_iter().filter_map(map_entry).collect()
+    } else {
+        target_entries.into_par_iter().filter_map(map_entry).collect()
+    }
 }
 
 
@@ -608,6 +721,176 @@ impl Drop for ForegroundLoadGuard {
 /// 現在進行中の表フォルダ読み込み・可視フォルダ向け背景処理の件数を返す。
 pub(crate) fn foreground_load_active_count() -> usize {
     FOREGROUND_LOAD_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// 背景専用 Rayon スレッドプール（背景メタデータ解析・プリキャッシュ・画面外サムネイル先読み用）。
+/// グローバル Rayon プール（表示中サムネイル・フォルダ走査・ソート・検索）から物理的に隔離し、
+/// Work-Stealing による巻き込みやキュー飢餓を構造的に防ぐ。
+static BACKGROUND_RAYON_POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+
+/// 論理コア数から背景専用 Rayon プールのスレッド数（1〜2）を算出する。
+/// CPU と外付けストレージ I/O の大半を表示中タスクへ残すため最大 2 スレッドに制限する。
+pub(crate) fn compute_background_pool_threads(available_cores: usize) -> usize {
+    available_cores.saturating_div(2).clamp(1, 2)
+}
+
+/// 背景専用 Rayon プール上でクロージャを実行する（万一プール生成失敗時は呼び出しスレッドで実行）。
+pub(crate) fn run_on_background_pool<R: Send, F: FnOnce() -> R + Send>(f: F) -> R {
+    let pool_opt = BACKGROUND_RAYON_POOL.get_or_init(|| {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2);
+        let num_threads = compute_background_pool_threads(cores);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(num_threads)
+            .thread_name(|i| format!("veloce-bg-{}", i))
+            .build()
+            .ok()
+    });
+    if let Some(pool) = pool_opt {
+        pool.install(f)
+    } else {
+        f()
+    }
+}
+
+/// スケジューリング静穏判定用のプロセス内単調時計。
+static SCHED_MONOTONIC_ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+pub(crate) fn sched_monotonic_now_ms() -> u64 {
+    let origin = SCHED_MONOTONIC_ORIGIN.get_or_init(std::time::Instant::now);
+    origin.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
+
+/// 表示中（ビューポート内）サムネイルバッチの実行中件数。
+static VIEWPORT_THUMB_ACTIVE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// フォルダ本体読み込み（走査・DB照合・ソート・emit）の実行中件数（背景メタデータ解析自身は含まない）。
+static DIR_LOAD_ACTIVE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// 最後に表示中サムネイルまたはフォルダ読み込みが活動した単調時刻（ms）。
+static LAST_VIEWPORT_ACTIVITY_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// ユーザー検索により遅延中の背景メタデータ解析を即時開始すべき世代番号（0 は未要求）。
+static METADATA_BG_URGENT_EPOCH: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// 背景メタデータ解析の開始前・チャンク間の待機パラメータ。
+const METADATA_BG_INITIAL_DELAY_MS: u64 = 1500;
+const METADATA_BG_QUIET_WINDOW_MS: u64 = 1000;
+const METADATA_BG_POLL_INTERVAL_MS: u64 = 50;
+
+pub(crate) fn touch_viewport_activity() {
+    LAST_VIEWPORT_ACTIVITY_MS.store(sched_monotonic_now_ms(), std::sync::atomic::Ordering::Release);
+}
+
+pub(crate) fn last_viewport_activity_ms() -> u64 {
+    LAST_VIEWPORT_ACTIVITY_MS.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub(crate) fn viewport_thumbnail_active_count() -> usize {
+    VIEWPORT_THUMB_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub(crate) fn dir_load_active_count() -> usize {
+    DIR_LOAD_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub(crate) fn mark_metadata_bg_search_urgent(epoch: u64) {
+    if epoch > 0 {
+        METADATA_BG_URGENT_EPOCH.store(epoch, std::sync::atomic::Ordering::Release);
+    }
+}
+
+pub(crate) fn is_metadata_bg_search_urgent(epoch: u64) -> bool {
+    epoch > 0 && METADATA_BG_URGENT_EPOCH.load(std::sync::atomic::Ordering::Acquire) == epoch
+}
+
+/// 表示中（ビューポート内）サムネイル生成の生存期間を表す RAII ガード。
+/// 取得時・解放時の双方で最終活動時刻を更新し、背景処理へ静穏ウィンドウを通知する。
+pub(crate) struct ViewportThumbGuard;
+
+impl ViewportThumbGuard {
+    pub(crate) fn acquire() -> Self {
+        VIEWPORT_THUMB_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        touch_viewport_activity();
+        Self
+    }
+}
+
+impl Drop for ViewportThumbGuard {
+    fn drop(&mut self) {
+        touch_viewport_activity();
+        VIEWPORT_THUMB_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// フォルダ読み込み本体の生存期間を表す RAII ガード。
+pub(crate) struct DirLoadGuard;
+
+impl DirLoadGuard {
+    pub(crate) fn acquire() -> Self {
+        DIR_LOAD_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        touch_viewport_activity();
+        Self
+    }
+}
+
+impl Drop for DirLoadGuard {
+    fn drop(&mut self) {
+        touch_viewport_activity();
+        DIR_LOAD_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// 背景メタデータ解析タスクの待機・実行・停止判定結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MetadataBgControl {
+    Run,
+    Wait,
+    Stop,
+}
+
+/// 背景メタデータ解析の開始・チャンク続行を判定する純粋関数。
+/// - 世代不一致またはディレクトリ不一致は最優先で `Stop`。
+/// - フォルダ本体読み込み中（`dir_load_active > 0`）は常に `Wait`。
+/// - 検索要求（`search_urgent == true`）がある場合は初期遅延・静穏待機をバイパスして `Run`（専用背景プールで実行）。
+/// - それ以外は、初期遅延（`elapsed_since_spawn_ms >= initial_delay_ms`）経過、
+///   かつ表示中サムネイル非稼働（`viewport_thumb_active == 0`）、
+///   かつ最終活動からの静穏期間（`quiet_elapsed_ms >= quiet_window_ms`）経過で `Run`。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decide_metadata_bg_control(
+    task_epoch: u64,
+    latest_epoch: u64,
+    current_dir: &str,
+    target_path: &str,
+    dir_load_active: usize,
+    viewport_thumb_active: usize,
+    elapsed_since_spawn_ms: u64,
+    quiet_elapsed_ms: u64,
+    initial_delay_ms: u64,
+    quiet_window_ms: u64,
+    search_urgent: bool,
+) -> MetadataBgControl {
+    if !should_continue_metadata_bg_task(task_epoch, latest_epoch, current_dir, target_path) {
+        return MetadataBgControl::Stop;
+    }
+    if dir_load_active > 0 {
+        return MetadataBgControl::Wait;
+    }
+    if search_urgent {
+        return MetadataBgControl::Run;
+    }
+    if elapsed_since_spawn_ms < initial_delay_ms {
+        return MetadataBgControl::Wait;
+    }
+    if viewport_thumb_active > 0 || quiet_elapsed_ms < quiet_window_ms {
+        return MetadataBgControl::Wait;
+    }
+    MetadataBgControl::Run
 }
 
 /// バックグラウンドメタデータ解析タスクが処理を継続すべきかを判定する。
@@ -688,60 +971,472 @@ pub(crate) fn filter_smart_folder_head_missing(
     (arcs, head_valid, head_missing, all_paths_for_bg_purge)
 }
 
-/// SQLite キャッシュテーブルを一括照会し、`files` 内の各 `ImageFile` にサムネイル有無・幅・高さ・検索用プロンプト等を復元する。
-/// `metadata_source = 'None'` かつ `searchable_prompt = ''` のレガシー空キャッシュ行は `meta_loaded = false` のまま維持し、
-/// 後続のバックグラウンド解析タスクで自己修復（`needs_jpeg_retry` / `needs_stealth_retry`）が実行されるようにする。
-pub(crate) fn apply_cached_metadata_to_files(
+/// `apply_cached_metadata_to_files_core` が発行する初期表示用 `SELECT ... WHERE hash_key IN (...)` を構築する。
+/// 取得列をサムネイル/メタデータ有無・寸法・`metadata_source`・プロンプト有無に限定し、
+/// SQLite が `UNIQUE` の `sqlite_autoindex_cache_1` を自動優先するのを避けるため
+/// `use_cover_index == true` 時は `INDEXED BY idx_cache_lookup_cover_v2` を明示する。
+pub(crate) fn build_cache_lookup_query(chunk_len: usize, use_cover_index: bool) -> String {
+    let mut placeholders = String::with_capacity(chunk_len.saturating_mul(2));
+    for i in 0..chunk_len {
+        if i > 0 {
+            placeholders.push(',');
+        }
+        placeholders.push('?');
+    }
+    if use_cover_index {
+        format!(
+            "SELECT hash_key, (thumbnail IS NOT NULL), (metadata IS NOT NULL), width, height, IFNULL(metadata_source, ''), (IFNULL(searchable_prompt, '') != '') FROM cache INDEXED BY {} WHERE hash_key IN ({})",
+            CACHE_LOOKUP_COVER_INDEX_NAME,
+            placeholders
+        )
+    } else {
+        format!(
+            "SELECT hash_key, (thumbnail IS NOT NULL), (metadata IS NOT NULL), width, height, IFNULL(metadata_source, ''), (IFNULL(searchable_prompt, '') != '') FROM cache WHERE hash_key IN ({})",
+            placeholders
+        )
+    }
+}
+
+enum PreparedLookupStmt<'conn> {
+    Cached(rusqlite::CachedStatement<'conn>),
+    Plain(rusqlite::Statement<'conn>),
+}
+
+impl<'conn> std::ops::Deref for PreparedLookupStmt<'conn> {
+    type Target = rusqlite::Statement<'conn>;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            PreparedLookupStmt::Cached(s) => s,
+            PreparedLookupStmt::Plain(s) => s,
+        }
+    }
+}
+
+impl<'conn> std::ops::DerefMut for PreparedLookupStmt<'conn> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            PreparedLookupStmt::Cached(s) => s,
+            PreparedLookupStmt::Plain(s) => s,
+        }
+    }
+}
+
+impl<'conn> PreparedLookupStmt<'conn> {
+    /// キャッシュ済みステートメントをキャッシュへ戻さずに破棄する（インデックス削除後の失効対策）。
+    fn discard(self) {
+        if let PreparedLookupStmt::Cached(s) = self {
+            s.discard();
+        }
+    }
+}
+
+/// 現在の接続から `idx_cache_lookup_cover_v2` が参照可能かを確認する（SQLite スキーマキャッシュ参照）。
+fn has_cache_lookup_cover_index(conn: &rusqlite::Connection) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1)",
+        rusqlite::params![CACHE_LOOKUP_COVER_INDEX_NAME],
+        |row| row.get(0),
+    )
+    .unwrap_or(false)
+}
+
+/// `db_lookup` チャンク用ステートメントを準備する。
+/// - フルチャンク（`CACHE_LOOKUP_CHUNK_SIZE` 件）のみ `prepare_cached` を使用し、端数長 SQL で接続のステートメントキャッシュを圧迫しない。
+/// - `*use_cover_index == true` で `INDEXED BY` が失敗した場合（移行完了前またはインデックス未作成 DB）は
+///   `*use_cover_index = false` に切り替えて通常クエリへフォールバックする。
+fn prepare_cache_lookup_stmt<'conn>(
+    conn: &'conn rusqlite::Connection,
+    chunk_len: usize,
+    use_cover_index: &mut bool,
+) -> rusqlite::Result<PreparedLookupStmt<'conn>> {
+    let prepare_one = |sql: &str| {
+        if chunk_len == CACHE_LOOKUP_CHUNK_SIZE {
+            conn.prepare_cached(sql).map(PreparedLookupStmt::Cached)
+        } else {
+            conn.prepare(sql).map(PreparedLookupStmt::Plain)
+        }
+    };
+    if *use_cover_index {
+        let indexed_sql = build_cache_lookup_query(chunk_len, true);
+        if let Ok(stmt) = prepare_one(&indexed_sql) {
+            return Ok(stmt);
+        }
+        *use_cover_index = false;
+    }
+    let plain_sql = build_cache_lookup_query(chunk_len, false);
+    prepare_one(&plain_sql)
+}
+
+/// SQLite キャッシュ照会結果 1 行を `files` の対応エントリへ反映する。
+/// 必須列（`hash_key`, `has_thumbnail`, `has_metadata`）の読み取りに成功した場合は
+/// `Some((has_thumbnail, has_metadata))` を返す。
+fn apply_cached_metadata_row(
     files: &mut [std::sync::Arc<ImageFile>],
     hash_to_idx: &std::collections::HashMap<String, usize>,
-    db_conn: &r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>,
-) {
-    if let Ok(conn) = db_conn.get() {
-        let hash_keys: Vec<String> = hash_to_idx.keys().cloned().collect();
-        for chunk in hash_keys.chunks(900) {
-            let placeholders = vec!["?"; chunk.len()].join(",");
-            let query = format!(
-                "SELECT hash_key, (thumbnail IS NOT NULL), (metadata IS NOT NULL), width, height, searchable_prompt, searchable_negative_prompt, searchable_source, IFNULL(metadata_source, '') FROM cache WHERE hash_key IN ({})",
-                placeholders
-            );
-            if let Ok(mut stmt) = conn.prepare(&query) {
-                let params: Vec<&dyn rusqlite::ToSql> =
-                    chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
-                if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(params), |row| {
-                    let hash_key: String = row.get(0)?;
-                    let has_thumbnail: bool = row.get(1)?;
-                    let has_metadata: bool = row.get(2)?;
-                    let width: u32 = row.get::<_, Option<u32>>(3).unwrap_or_default().unwrap_or(0);
-                    let height: u32 = row.get::<_, Option<u32>>(4).unwrap_or_default().unwrap_or(0);
-                    let prompt: String = row.get::<_, Option<String>>(5).unwrap_or_default().unwrap_or_default();
-                    let negative_prompt: String = row.get::<_, Option<String>>(6).unwrap_or_default().unwrap_or_default();
-                    let source: String = row.get::<_, Option<String>>(7).unwrap_or_default().unwrap_or_default();
-                    let metadata_source: String = row.get::<_, Option<String>>(8).unwrap_or_default().unwrap_or_default();
-                    Ok((hash_key, has_thumbnail, has_metadata, width, height, prompt, negative_prompt, source, metadata_source))
-                }) {
-                    for row in rows.flatten() {
-                        let (hash_key, has_thumbnail, has_metadata, width, height, prompt, negative_prompt, source, metadata_source) = row;
-                        if let Some(&idx) = hash_to_idx.get(&hash_key) {
-                            if let Some(f_arc) = files.get_mut(idx) {
-                                let f = std::sync::Arc::make_mut(f_arc);
-                                f.has_thumbnail_cache = has_thumbnail;
-                                if has_metadata {
-                                    f.width = width;
-                                    f.height = height;
-                                    f.prompt = prompt.clone();
-                                    f.negative_prompt = negative_prompt.clone();
-                                    f.source = source.clone();
-                                    f.unified_search_text = format!("{} {} {} {}", f.name.to_lowercase(), prompt, negative_prompt, source);
-                                    let is_legacy_empty = metadata_source == "None" && prompt.is_empty();
-                                    f.meta_loaded = !is_legacy_empty;
-                                }
-                            }
+    row: &rusqlite::Row<'_>,
+) -> Option<(bool, bool)> {
+    let hash_key = row.get_ref(0).ok()?.as_str().ok()?;
+    let has_thumbnail: bool = row.get(1).ok()?;
+    let has_metadata: bool = row.get(2).ok()?;
+
+    if let Some(&idx) = hash_to_idx.get(hash_key) {
+        if let Some(f_arc) = files.get_mut(idx) {
+            let f = std::sync::Arc::make_mut(f_arc);
+            f.has_thumbnail_cache = has_thumbnail;
+            if has_metadata {
+                let width: u32 = row.get::<_, Option<u32>>(3).unwrap_or_default().unwrap_or(0);
+                let height: u32 = row.get::<_, Option<u32>>(4).unwrap_or_default().unwrap_or(0);
+                let metadata_source = row
+                    .get_ref(5)
+                    .ok()
+                    .and_then(|v| v.as_str().ok())
+                    .unwrap_or("");
+                let has_prompt: bool = row.get::<_, Option<bool>>(6).unwrap_or_default().unwrap_or(false);
+                let is_legacy_empty = metadata_source == "None" && !has_prompt;
+                f.width = width;
+                f.height = height;
+                f.meta_loaded = !is_legacy_empty;
+            }
+        }
+    }
+    Some((has_thumbnail, has_metadata))
+}
+
+/// 指定した `target_hashes`（昇順ソート済み）の検索用テキスト
+/// （`searchable_prompt`, `searchable_negative_prompt`, `searchable_source`）を既存接続 `conn` 上で取得する。
+/// `sqlite_autoindex_cache_1` で `rowid` を解決してから BLOB を含まない `cache_fts` を `rowid IN (...)` で参照し、
+/// `cache_fts` が存在しない環境や未同期行のみ `cache` テーブルへフォールバックする。
+fn fetch_search_texts_by_hashes_on_conn(
+    conn: &rusqlite::Connection,
+    target_hashes: &[&str],
+) -> std::collections::HashMap<String, (String, String, String)> {
+    let mut result = std::collections::HashMap::new();
+    if target_hashes.is_empty() {
+        return result;
+    }
+
+    let mut rowid_to_hash: Vec<(i64, &str)> = Vec::with_capacity(target_hashes.len());
+    for chunk in target_hashes.chunks(CACHE_LOOKUP_CHUNK_SIZE) {
+        let mut placeholders = String::with_capacity(chunk.len().saturating_mul(2));
+        for i in 0..chunk.len() {
+            if i > 0 {
+                placeholders.push(',');
+            }
+            placeholders.push('?');
+        }
+        let sql = format!(
+            "SELECT hash_key, rowid FROM cache WHERE hash_key IN ({})",
+            placeholders
+        );
+        let stmt_res = if chunk.len() == CACHE_LOOKUP_CHUNK_SIZE {
+            conn.prepare_cached(&sql).map(PreparedLookupStmt::Cached)
+        } else {
+            conn.prepare(&sql).map(PreparedLookupStmt::Plain)
+        };
+        if let Ok(mut stmt) = stmt_res {
+            if let Ok(mut rows) = stmt.query(rusqlite::params_from_iter(chunk.iter().copied())) {
+                while let Ok(Some(row)) = rows.next() {
+                    if let (Some(hk), Ok(rid)) = (
+                        row.get_ref(0).ok().and_then(|v| v.as_str().ok()),
+                        row.get::<_, i64>(1),
+                    ) {
+                        if let Ok(pos) = target_hashes.binary_search(&hk) {
+                            rowid_to_hash.push((rid, target_hashes[pos]));
                         }
                     }
                 }
             }
         }
     }
+
+    if rowid_to_hash.is_empty() {
+        return result;
+    }
+    rowid_to_hash.sort_unstable_by_key(|&(rid, _)| rid);
+
+    let mut fts_available = true;
+    for chunk in rowid_to_hash.chunks(CACHE_LOOKUP_CHUNK_SIZE) {
+        if !fts_available {
+            break;
+        }
+        let mut placeholders = String::with_capacity(chunk.len().saturating_mul(2));
+        for i in 0..chunk.len() {
+            if i > 0 {
+                placeholders.push(',');
+            }
+            placeholders.push('?');
+        }
+        let sql = format!(
+            "SELECT hash_key, IFNULL(searchable_prompt, ''), IFNULL(searchable_negative_prompt, ''), IFNULL(searchable_source, '') FROM cache_fts WHERE rowid IN ({})",
+            placeholders
+        );
+        match conn.prepare(&sql) {
+            Ok(mut stmt) => {
+                if let Ok(mut rows) = stmt.query(rusqlite::params_from_iter(chunk.iter().map(|&(rid, _)| rid))) {
+                    while let Ok(Some(row)) = rows.next() {
+                        if let (Ok(hk), Ok(sp), Ok(snp), Ok(ss)) = (
+                            row.get::<_, String>(0),
+                            row.get::<_, String>(1),
+                            row.get::<_, String>(2),
+                            row.get::<_, String>(3),
+                        ) {
+                            result.insert(hk, (sp, snp, ss));
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                fts_available = false;
+            }
+        }
+    }
+
+    let missing_hashes: Vec<&str> = rowid_to_hash
+        .iter()
+        .map(|&(_, hk)| hk)
+        .filter(|hk| !result.contains_key(*hk))
+        .collect();
+    if !missing_hashes.is_empty() {
+        for chunk in missing_hashes.chunks(CACHE_LOOKUP_CHUNK_SIZE) {
+            let mut placeholders = String::with_capacity(chunk.len().saturating_mul(2));
+            for i in 0..chunk.len() {
+                if i > 0 {
+                    placeholders.push(',');
+                }
+                placeholders.push('?');
+            }
+            let sql = format!(
+                "SELECT hash_key, IFNULL(searchable_prompt, ''), IFNULL(searchable_negative_prompt, ''), IFNULL(searchable_source, '') FROM cache WHERE hash_key IN ({})",
+                placeholders
+            );
+            if let Ok(mut stmt) = conn.prepare(&sql) {
+                if let Ok(mut rows) = stmt.query(rusqlite::params_from_iter(chunk.iter().copied())) {
+                    while let Ok(Some(row)) = rows.next() {
+                        if let (Ok(hk), Ok(sp), Ok(snp), Ok(ss)) = (
+                            row.get::<_, String>(0),
+                            row.get::<_, String>(1),
+                            row.get::<_, String>(2),
+                            row.get::<_, String>(3),
+                        ) {
+                            result.insert(hk, (sp, snp, ss));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    result
+}
+
+/// `files` 内の `meta_loaded == true` かつ検索テキスト未充填のエントリに `cache_fts`（またはフォールバック `cache`）から
+/// `prompt` / `negative_prompt` / `source` / `unified_search_text` を反映する。既存の `meta_loaded` は上書きしない。
+fn hydrate_files_search_text_on_conn(
+    files: &mut [std::sync::Arc<ImageFile>],
+    conn: &rusqlite::Connection,
+) -> usize {
+    let owned_hashes: Vec<String> = files
+        .iter()
+        .filter(|f| {
+            f.meta_loaded
+                && !f.hash_key.is_empty()
+                && f.prompt.is_empty()
+                && f.negative_prompt.is_empty()
+                && f.source.is_empty()
+        })
+        .map(|f| f.hash_key.to_string())
+        .collect();
+    if owned_hashes.is_empty() {
+        return 0;
+    }
+    let mut target_hashes: Vec<&str> = owned_hashes.iter().map(|s| s.as_str()).collect();
+    target_hashes.sort_unstable();
+    target_hashes.dedup();
+
+    let mut search_map = fetch_search_texts_by_hashes_on_conn(conn, &target_hashes);
+    if search_map.is_empty() {
+        return 0;
+    }
+
+    let mut updated = 0usize;
+    for f_arc in files.iter_mut() {
+        if f_arc.meta_loaded
+            && !f_arc.hash_key.is_empty()
+            && f_arc.prompt.is_empty()
+            && f_arc.negative_prompt.is_empty()
+            && f_arc.source.is_empty()
+        {
+            if let Some((sp, snp, ss)) = search_map.remove(f_arc.hash_key.as_str()) {
+                let f = std::sync::Arc::make_mut(f_arc);
+                f.unified_search_text = format!("{} {} {} {}", f.name.to_lowercase(), sp, snp, ss);
+                f.prompt = sp;
+                f.negative_prompt = snp;
+                f.source = ss;
+                updated += 1;
+            }
+        }
+    }
+    updated
+}
+
+/// 表示中通常フォルダの未充填検索テキストをオンデマンドで `AppState` へ反映する。
+/// DB 読み取り中はロックを保持せず、読み取り後に世代・カレントディレクトリ一致を再検証してから適用する。
+pub(crate) fn hydrate_normal_folder_search_text_for_state(state: &AppState) -> usize {
+    if state.normal_search_hydrated.load(std::sync::atomic::Ordering::Acquire) {
+        return 0;
+    }
+    let start_epoch = current_metadata_bg_epoch();
+    let start_dir = state.current_dir.read().clone();
+    if start_dir.is_empty() || start_dir.starts_with("smart://") {
+        return 0;
+    }
+    let owned_hashes: Vec<String> = {
+        let all_files = state.all_files.read();
+        all_files
+            .iter()
+            .filter(|f| {
+                f.meta_loaded
+                    && !f.hash_key.is_empty()
+                    && f.prompt.is_empty()
+                    && f.negative_prompt.is_empty()
+                    && f.source.is_empty()
+            })
+            .map(|f| f.hash_key.to_string())
+            .collect()
+    };
+    if owned_hashes.is_empty() {
+        if current_metadata_bg_epoch() == start_epoch && *state.current_dir.read() == start_dir {
+            state.normal_search_hydrated.store(true, std::sync::atomic::Ordering::Release);
+        }
+        return 0;
+    }
+    let mut target_hashes: Vec<&str> = owned_hashes.iter().map(|s| s.as_str()).collect();
+    target_hashes.sort_unstable();
+    target_hashes.dedup();
+
+    let mut search_map = match state.db_conn.get() {
+        Ok(conn) => fetch_search_texts_by_hashes_on_conn(&conn, &target_hashes),
+        Err(_) => return 0,
+    };
+
+    if current_metadata_bg_epoch() != start_epoch || *state.current_dir.read() != start_dir {
+        return 0;
+    }
+
+    let mut updated_by_hash: std::collections::HashMap<String, std::sync::Arc<ImageFile>> =
+        std::collections::HashMap::with_capacity(search_map.len());
+    if !search_map.is_empty() {
+        let mut all_files = state.all_files.write();
+        if current_metadata_bg_epoch() != start_epoch || *state.current_dir.read() != start_dir {
+            return 0;
+        }
+        for f_arc in all_files.iter_mut() {
+            if f_arc.meta_loaded
+                && !f_arc.hash_key.is_empty()
+                && f_arc.prompt.is_empty()
+                && f_arc.negative_prompt.is_empty()
+                && f_arc.source.is_empty()
+            {
+                if let Some((sp, snp, ss)) = search_map.remove(f_arc.hash_key.as_str()) {
+                    let hk = f_arc.hash_key.to_string();
+                    let f = std::sync::Arc::make_mut(f_arc);
+                    f.unified_search_text = format!("{} {} {} {}", f.name.to_lowercase(), sp, snp, ss);
+                    f.prompt = sp;
+                    f.negative_prompt = snp;
+                    f.source = ss;
+                    updated_by_hash.insert(hk, std::sync::Arc::clone(f_arc));
+                }
+            }
+        }
+    }
+
+    if !updated_by_hash.is_empty() {
+        let mut filtered_files = state.filtered_files.write();
+        if current_metadata_bg_epoch() != start_epoch || *state.current_dir.read() != start_dir {
+            return 0;
+        }
+        for f_arc in filtered_files.iter_mut() {
+            if let Some(updated_arc) = updated_by_hash.get(f_arc.hash_key.as_str()) {
+                *f_arc = std::sync::Arc::clone(updated_arc);
+            }
+        }
+    }
+
+    state.normal_search_hydrated.store(true, std::sync::atomic::Ordering::Release);
+    updated_by_hash.len()
+}
+
+/// SQLite キャッシュテーブルを一括照会し、`files` 内の各 `ImageFile` にサムネイル有無・幅・高さ・検索用プロンプト等を復元する。
+/// `metadata_source = 'None'` かつ `searchable_prompt = ''` のレガシー空キャッシュ行は `meta_loaded = false` のまま維持し、
+/// 後続のバックグラウンド解析タスクで自己修復（`needs_jpeg_retry` / `needs_stealth_retry`）が実行されるようにする。
+#[cfg(test)]
+#[cfg(test)]
+pub(crate) fn apply_cached_metadata_to_files(
+    files: &mut [std::sync::Arc<ImageFile>],
+    hash_to_idx: &std::collections::HashMap<String, usize>,
+    db_conn: &r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>,
+) {
+    let _ = apply_cached_metadata_to_files_core(files, hash_to_idx, db_conn, true);
+}
+
+/// `apply_cached_metadata_to_files` の本体。
+/// `include_search_text == false` 時は幅狭カバリングインデックス `idx_cache_lookup_cover_v2` から
+/// 初期表示とキャッシュ判定に必要な 7 値のみを取得し、検索テキストは検索実行時に `cache_fts` から遅延充填する。
+/// カバリングインデックスを使用して全チャンクを照会できた場合は `true` を返す。
+pub(crate) fn apply_cached_metadata_to_files_core(
+    files: &mut [std::sync::Arc<ImageFile>],
+    hash_to_idx: &std::collections::HashMap<String, usize>,
+    db_conn: &r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>,
+    include_search_text: bool,
+) -> bool {
+    let Ok(conn) = db_conn.get() else {
+        return false;
+    };
+    // B-tree リーフ参照の局所性を高めるため借用スライスで昇順ソートし、不要な String クローンを避ける
+    let mut hash_keys: Vec<&str> = hash_to_idx.keys().map(|s| s.as_str()).collect();
+    hash_keys.sort_unstable();
+    let mut use_cover_index = has_cache_lookup_cover_index(&conn);
+    let mut executed_chunks = 0usize;
+    for chunk in hash_keys.chunks(CACHE_LOOKUP_CHUNK_SIZE) {
+        executed_chunks += 1;
+        for attempt in 0..2 {
+            let Ok(mut stmt) = prepare_cache_lookup_stmt(&conn, chunk.len(), &mut use_cover_index) else {
+                break;
+            };
+            let used_cover = use_cover_index;
+            let mut chunk_rows = 0usize;
+            let mut step_failed = false;
+            match stmt.query(rusqlite::params_from_iter(chunk.iter().copied())) {
+                Ok(mut rows) => loop {
+                    match rows.next() {
+                        Ok(Some(row)) => {
+                            let _ = apply_cached_metadata_row(files, hash_to_idx, row);
+                            chunk_rows += 1;
+                        }
+                        Ok(None) => break,
+                        Err(_) => {
+                            step_failed = true;
+                            break;
+                        }
+                    }
+                },
+                Err(_) => {
+                    step_failed = true;
+                }
+            }
+            // prepare_cached 由来の失効ステートメントが実行時エラーになった場合のみ破棄して通常クエリへフォールバックする
+            if step_failed && attempt == 0 && used_cover && chunk_rows == 0 {
+                stmt.discard();
+                use_cover_index = false;
+                continue;
+            }
+            break;
+        }
+    }
+    if include_search_text {
+        let _ = hydrate_files_search_text_on_conn(files, &conn);
+    }
+    executed_chunks > 0 && use_cover_index
 }
 
 /// 検索ボックスのクエリ文字列を包含語（includes）と除外語（excludes）に分解する。
@@ -790,6 +1485,9 @@ fn load_directory(
     let db_conn_purge = state.db_conn.clone();
     let settings_db_clone = state.settings_db_conn.clone();
     let is_smart_target = target_path.starts_with("smart://");
+    let initial_search_query = state.search_query.read().clone();
+    let (init_inc, init_exc) = parse_search_terms(&initial_search_query);
+    let initial_has_search_terms = !init_inc.is_empty() || !init_exc.is_empty();
     let smart_folders_clone = state.smart_folders.read().clone();
     let current_sort = state.sort_config.read().clone();
 
@@ -809,8 +1507,11 @@ fn load_directory(
     // 旧フォルダ向けに実行中のサムネイル一括生成およびバックグラウンドメタデータ解析へ打ち切りを通知する
     advance_thumbnail_batch_epoch();
     let metadata_bg_epoch = advance_metadata_bg_epoch();
+    METADATA_BG_URGENT_EPOCH.store(0, std::sync::atomic::Ordering::Release);
+    touch_viewport_activity();
     // プリキャッシュへ表のフォルダ読み込み進行中であることを通知する RAII ガード
     let load_fg_guard = ForegroundLoadGuard::acquire();
+    let dir_load_guard = DirLoadGuard::acquire();
 
     // ディレクトリ変更時にRust側の状態をリセット
     state.all_files.write().clear();
@@ -824,10 +1525,15 @@ fn load_directory(
         state
             .smart_search_hydrated
             .store(false, std::sync::atomic::Ordering::Release);
+    } else {
+        state
+            .normal_search_hydrated
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 
     tauri::async_runtime::spawn(async move {
         let _load_fg_guard = load_fg_guard;
+        let _dir_load_guard = dir_load_guard;
         let path_for_spawn = path_clone.clone();
         let is_smart_folder = path_for_spawn.starts_with("smart://");
 
@@ -951,9 +1657,14 @@ fn load_directory(
                         let paths = std::sync::Arc::new(files.iter().map(|f| f.path.clone()).collect::<Vec<String>>());
                         state.rebuild_all_and_filtered_indices(&files);
 
-                        *state.all_files.write() = files.clone();
-                        *state.filtered_files.write() = files.clone();
-                        *state.image_paths.write() = paths;
+                        {
+                            let mut all_lock = state.all_files.write();
+                            let mut filt_lock = state.filtered_files.write();
+                            let mut path_lock = state.image_paths.write();
+                            *all_lock = files.clone();
+                            *filt_lock = files.clone();
+                            *path_lock = paths;
+                        }
                         files
                     } else {
                         // フィルタあり: 既にソート済みの順序を維持したまま高速並列フィルタリング（再ソート不要）
@@ -990,9 +1701,14 @@ fn load_directory(
                         state.rebuild_all_indices(&files);
                         state.rebuild_filtered_indices(&filtered_vec);
 
-                        *state.all_files.write() = files.clone();
-                        *state.filtered_files.write() = filtered_vec.clone();
-                        *state.image_paths.write() = paths;
+                        {
+                            let mut all_lock = state.all_files.write();
+                            let mut filt_lock = state.filtered_files.write();
+                            let mut path_lock = state.image_paths.write();
+                            *all_lock = files.clone();
+                            *filt_lock = filtered_vec.clone();
+                            *path_lock = paths;
+                        }
                         filtered_vec
                     };
 
@@ -1267,8 +1983,7 @@ fn load_directory(
                 }
                 (valid_files, missing)
             } else {
-                let normal_files = scan_directory_media_entries(&path_for_spawn);
-                (normal_files, Vec::new())
+                (scan_directory_media_entries(&path_for_spawn), Vec::new())
             };
 
             let mut files = files;
@@ -1292,7 +2007,12 @@ fn load_directory(
                     }
                 }
 
-                apply_cached_metadata_to_files(&mut files, &hash_to_idx, &db_conn_clone);
+                let _ = apply_cached_metadata_to_files_core(
+                    &mut files,
+                    &hash_to_idx,
+                    &db_conn_clone,
+                    initial_has_search_terms,
+                );
             }
 
             println!("[Veloce: PERF] load_directory for {} completed in {}ms (total files: {})", path_for_spawn, t_load_start.elapsed().as_millis(), files.len());
@@ -1301,7 +2021,7 @@ fn load_directory(
         }).await;
 
         let (files, missing_paths) = match files_result {
-            Ok((f, m)) => (f, m),
+            Ok(v) => v,
             Err(_) => return,
         };
 
@@ -1311,7 +2031,16 @@ fn load_directory(
                 return;
             }
 
-            *state.all_files.write() = files.clone();
+            {
+                let mut all_lock = state.all_files.write();
+                *all_lock = files.clone();
+                if !is_smart_folder {
+                    let hydrated_now = files.is_empty() || initial_has_search_terms;
+                    state
+                        .normal_search_hydrated
+                        .store(hydrated_now, std::sync::atomic::Ordering::Release);
+                }
+            }
             state.rebuild_all_indices(&files);
 
             let total_count = apply_filters_and_sort(None, &state);
@@ -1362,12 +2091,78 @@ fn load_directory(
 
         let app_for_bg = app_clone.clone();
         let path_for_bg = path_clone.clone();
+        // フォルダ表示時点の検索クエリが既に空でない場合は遅延をバイパスして即時解析へ進める
+        let initial_has_search = app_clone
+            .try_state::<AppState>()
+            .map(|s| !s.search_query.read().trim().is_empty())
+            .unwrap_or(false);
+        if initial_has_search {
+            mark_metadata_bg_search_urgent(metadata_bg_epoch);
+        }
         let meta_bg_fg_guard = ForegroundLoadGuard::acquire();
+        // フォルダ本体読み込み完了を明示してから背景メタデータ解析タスクを起動する
+        drop(_dir_load_guard);
+        let bg_spawn_ms = sched_monotonic_now_ms();
         tauri::async_runtime::spawn(async move {
             let _meta_bg_fg_guard = meta_bg_fg_guard;
-            // フォルダ表示直後の画面内サムネイル初期生成（フロントエンド）に CPU とディスク I/O を優先配分するため、
-            // メタデータ全件解析タスクの開始を 800ms 遅延させる
-            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            let wait_until_bg_turn = |require_initial_delay: bool| {
+                let app_ref = app_for_bg.clone();
+                let path_ref = path_for_bg.clone();
+                async move {
+                    let delay_ms = if require_initial_delay {
+                        METADATA_BG_INITIAL_DELAY_MS
+                    } else {
+                        0
+                    };
+                    loop {
+                        let Some(state) = app_ref.try_state::<AppState>() else {
+                            return false;
+                        };
+                        let cur_dir = state.current_dir.read().clone();
+                        let now_ms = sched_monotonic_now_ms();
+                        let elapsed = now_ms.saturating_sub(bg_spawn_ms);
+                        let quiet = now_ms.saturating_sub(last_viewport_activity_ms());
+                        let urgent = is_metadata_bg_search_urgent(metadata_bg_epoch);
+                        match decide_metadata_bg_control(
+                            metadata_bg_epoch,
+                            current_metadata_bg_epoch(),
+                            &cur_dir,
+                            &path_ref,
+                            dir_load_active_count(),
+                            viewport_thumbnail_active_count(),
+                            elapsed,
+                            quiet,
+                            delay_ms,
+                            METADATA_BG_QUIET_WINDOW_MS,
+                            urgent,
+                        ) {
+                            MetadataBgControl::Run => {
+                                // バックグラウンド DB マイグレーション（CREATE INDEX 等）が書き込みロックを保持している間は待機し、
+                                // busy_timeout によるコミット失敗を回避する（Stop 判定は上の decide_metadata_bg_control で即時返却）。
+                                if !is_db_migration_running() {
+                                    return true;
+                                }
+                                tokio::time::sleep(std::time::Duration::from_millis(
+                                    METADATA_BG_POLL_INTERVAL_MS,
+                                ))
+                                .await;
+                            }
+                            MetadataBgControl::Stop => return false,
+                            MetadataBgControl::Wait => {
+                                tokio::time::sleep(std::time::Duration::from_millis(
+                                    METADATA_BG_POLL_INTERVAL_MS,
+                                ))
+                                .await;
+                            }
+                        }
+                    }
+                }
+            };
+
+            // 初期表示（画面内サムネイル生成）が落ち着くまで待機し、フォルダ切替時は即時終了、検索時は即時開始する
+            if !wait_until_bg_turn(true).await {
+                return;
+            }
 
             // (a) 遅延明けに paths_to_process を構築する前に世代およびカレントディレクトリを検証
             let paths_to_process = {
@@ -1401,34 +2196,41 @@ fn load_directory(
             let mut processed_count = 0;
             let mut last_emit = std::time::Instant::now();
 
-            const METADATA_CHUNK_SIZE: usize = 200;
+            const METADATA_CHUNK_SIZE: usize = 32;
             const EMIT_THROTTLE_MS: u128 = 150;
 
             for chunk in paths_to_process.chunks(METADATA_CHUNK_SIZE) {
+                // 各チャンク開始前に表示中サムネイルへの譲歩および世代・ディレクトリ一致を検証する
+                if !wait_until_bg_turn(false).await {
+                    break;
+                }
                 if let Some(state) = app_for_bg.try_state::<AppState>() {
-                    // (b) 各チャンクの処理前に世代およびカレントディレクトリを検証（旧世代なら DB 書き込み前に終了）
-                    let should_continue = {
-                        let cur_dir = state.current_dir.read();
-                        should_continue_metadata_bg_task(
-                            metadata_bg_epoch,
-                            current_metadata_bg_epoch(),
-                            &cur_dir,
-                            &path_for_bg,
-                        )
-                    };
-                    if !should_continue {
-                        break;
-                    }
-
                     let chunk_paths = chunk.to_vec();
                     let db_conn_clone = state.db_conn.clone();
-                    
+
                     let metadata_results = tokio::task::spawn_blocking(move || {
                         use rayon::prelude::*;
-                        let results: Vec<_> = chunk_paths.into_par_iter().map(|(idx, p, mtime, ctime, size)| {
-                            let (meta, fetched_mtime, fetched_size, row) = get_full_metadata_for_path_with_stat_inner(&p, mtime, ctime, size, &db_conn_clone, false);
-                            (idx, p, meta, fetched_mtime, fetched_size, row)
-                        }).collect();
+                        // 背景専用 Rayon プール上で実行し、各アイテム開始前に世代交代を確認して未着手アイテムを即時打ち切る
+                        let results: Vec<_> = run_on_background_pool(|| {
+                            chunk_paths
+                                .into_par_iter()
+                                .filter_map(|(idx, p, mtime, ctime, size)| {
+                                    if current_metadata_bg_epoch() != metadata_bg_epoch {
+                                        return None;
+                                    }
+                                    let (meta, fetched_mtime, fetched_size, row) =
+                                        get_full_metadata_for_path_with_stat_inner(
+                                            &p,
+                                            mtime,
+                                            ctime,
+                                            size,
+                                            &db_conn_clone,
+                                            false,
+                                        );
+                                    Some((idx, p, meta, fetched_mtime, fetched_size, row))
+                                })
+                                .collect()
+                        });
 
                         // パース完了時点で世代が進んでいた場合は DB 書き込みを行わずに打ち切る
                         if current_metadata_bg_epoch() != metadata_bg_epoch {
@@ -1526,8 +2328,13 @@ fn load_directory(
                         });
                     }
 
-                    // チャンク処理完了後に短時間スリープを挟み、CPUとディスクI/Oの占有を抑制してフロントエンドのUI応答やサムネイル生成を優先する
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    // チャンク処理完了後に短時間スリープを挟み、CPUとディスクI/Oの占有を抑制する（検索要求時は短縮）
+                    let inter_chunk_ms = if is_metadata_bg_search_urgent(metadata_bg_epoch) {
+                        10
+                    } else {
+                        50
+                    };
+                    tokio::time::sleep(std::time::Duration::from_millis(inter_chunk_ms)).await;
                 }
             }
         });
@@ -1611,6 +2418,20 @@ pub fn extract_natural_key(s: &str) -> NaturalKey {
 /// 比較ごとの文字列パースを完全に排除し、SmallVec によるインラインスタック確保で大量ファイル時もヒープ割り当てを大幅削減
 pub fn sort_files_by_natural_name(files: &mut [std::sync::Arc<ImageFile>], asc: bool) {
     use rayon::prelude::*;
+    if files.len() <= PARALLEL_WORK_THRESHOLD {
+        let mut with_keys: Vec<(NaturalKey, std::sync::Arc<ImageFile>)> = files
+            .iter()
+            .map(|f| (extract_natural_key(&f.name), f.clone()))
+            .collect();
+        with_keys.sort_unstable_by(|a, b| {
+            let cmp = a.0.cmp(&b.0);
+            if asc { cmp } else { cmp.reverse() }
+        });
+        for (target, (_, src)) in files.iter_mut().zip(with_keys.into_iter()) {
+            *target = src;
+        }
+        return;
+    }
     let mut with_keys: Vec<(NaturalKey, std::sync::Arc<ImageFile>)> = files
         .par_iter()
         .map(|f| (extract_natural_key(&f.name), f.clone()))
@@ -1910,11 +2731,15 @@ pub(crate) fn apply_filters_and_sort(app: Option<&tauri::AppHandle>, state: &App
     let search_query = state.search_query.read().clone();
     let (include_terms, exclude_terms) = parse_search_terms(&search_query);
     let has_search_terms = !include_terms.is_empty() || !exclude_terms.is_empty();
-    if has_search_terms
-        && state.current_dir.read().starts_with("smart://")
-        && !state.smart_search_hydrated.load(std::sync::atomic::Ordering::Acquire)
-    {
-        crate::smart_folder::hydrate_smart_folder_search_text_for_state(state, None);
+    if has_search_terms {
+        let is_smart_dir = state.current_dir.read().starts_with("smart://");
+        if is_smart_dir {
+            if !state.smart_search_hydrated.load(std::sync::atomic::Ordering::Acquire) {
+                crate::smart_folder::hydrate_smart_folder_search_text_for_state(state, None);
+            }
+        } else if !state.normal_search_hydrated.load(std::sync::atomic::Ordering::Acquire) {
+            hydrate_normal_folder_search_text_for_state(state);
+        }
     }
 
     let all_files = state.all_files.read();
@@ -1922,6 +2747,12 @@ pub(crate) fn apply_filters_and_sort(app: Option<&tauri::AppHandle>, state: &App
 
     let mut filtered: Vec<std::sync::Arc<ImageFile>> = if !has_search_terms {
         all_files.clone()
+    } else if all_files.len() <= PARALLEL_WORK_THRESHOLD {
+        all_files
+            .iter()
+            .filter(|f| matches_search_terms(&f.unified_search_text, &include_terms, &exclude_terms))
+            .cloned()
+            .collect()
     } else {
         use rayon::prelude::*;
         all_files
@@ -2081,6 +2912,10 @@ pub(crate) fn set_view_params_inner(
 
     let (inc_check, exc_check) = parse_search_terms(&search_query);
     let has_search_query = !inc_check.is_empty() || !exc_check.is_empty();
+    if has_search_query {
+        // 検索入力時は遅延中の背景メタデータ解析を即時開始させ、プロンプト検索結果の欠落を防ぐ
+        mark_metadata_bg_search_urgent(current_metadata_bg_epoch());
+    }
     *state.sort_config.write() = SortConfig { key: sort_key, asc };
     *state.search_query.write() = search_query;
     *state.rating_filter_val.lock() = rating_filter_val;
@@ -2088,11 +2923,15 @@ pub(crate) fn set_view_params_inner(
     if skip_sort {
         state.filtered_files.read().len()
     } else {
-        if has_search_query
-            && state.current_dir.read().starts_with("smart://")
-            && !state.smart_search_hydrated.load(std::sync::atomic::Ordering::Acquire)
-        {
-            crate::smart_folder::hydrate_smart_folder_search_text_for_state(state, None);
+        if has_search_query {
+            let is_smart_dir = state.current_dir.read().starts_with("smart://");
+            if is_smart_dir {
+                if !state.smart_search_hydrated.load(std::sync::atomic::Ordering::Acquire) {
+                    crate::smart_folder::hydrate_smart_folder_search_text_for_state(state, None);
+                }
+            } else if !state.normal_search_hydrated.load(std::sync::atomic::Ordering::Acquire) {
+                hydrate_normal_folder_search_text_for_state(state);
+            }
         }
         apply_filters_and_sort(app, state)
     }
@@ -5347,6 +6186,7 @@ fn main() {
             viewer_pool_ready: std::sync::atomic::AtomicBool::new(false),
             viewer_pool_spawned: std::sync::atomic::AtomicBool::new(false),
             smart_search_hydrated: std::sync::atomic::AtomicBool::new(false),
+            normal_search_hydrated: std::sync::atomic::AtomicBool::new(true),
             tag_cache: parking_lot::RwLock::new(state::FastHashMap::default()),
             db_conn,
             settings_db_conn,
@@ -5616,6 +6456,7 @@ pub(crate) fn create_test_app_state(current_dir: &str) -> crate::state::AppState
         viewer_pool_ready: std::sync::atomic::AtomicBool::new(false),
         viewer_pool_spawned: std::sync::atomic::AtomicBool::new(false),
         smart_search_hydrated: std::sync::atomic::AtomicBool::new(false),
+        normal_search_hydrated: std::sync::atomic::AtomicBool::new(true),
         tag_cache: parking_lot::RwLock::new(crate::state::FastHashMap::default()),
         db_conn: db_conn.clone(),
         settings_db_conn: db_conn,
@@ -11136,6 +11977,307 @@ mod viewer_tests {
         assert!(all_after[0].unified_search_text.contains("silver hair"));
     }
 
+    #[test]
+    fn test_cache_db_migration_v1_to_v2_and_lookup_covering_index() {
+        use std::sync::Arc;
+        let index_exists = |conn: &rusqlite::Connection| -> bool {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1)",
+                rusqlite::params![CACHE_LOOKUP_COVER_INDEX_NAME],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+
+        // 1. 既存データありの v1 DB では init_cache_schema_ddl が同期的にインデックスを作らないこと
+        //    また migrate_cache_db が v0->v1 バックフィルを再実行せず v1->v2 のみ適用すること
+        let pool = r2d2::Pool::builder()
+            .max_size(1)
+            .build(r2d2_sqlite::SqliteConnectionManager::memory())
+            .unwrap();
+        {
+            let mut conn = pool.get().unwrap();
+            conn.execute(
+                "CREATE TABLE cache (
+                    hash_key TEXT PRIMARY KEY,
+                    thumbnail BLOB,
+                    metadata TEXT,
+                    last_accessed INTEGER,
+                    width INTEGER DEFAULT 0,
+                    height INTEGER DEFAULT 0,
+                    path TEXT DEFAULT '',
+                    size INTEGER DEFAULT 0,
+                    mtime INTEGER DEFAULT 0,
+                    ctime INTEGER DEFAULT 0,
+                    searchable_prompt TEXT DEFAULT '',
+                    searchable_negative_prompt TEXT DEFAULT '',
+                    searchable_source TEXT DEFAULT '',
+                    metadata_source TEXT DEFAULT ''
+                )",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO cache (hash_key, thumbnail, metadata, width, height, path, searchable_prompt, searchable_negative_prompt, searchable_source, metadata_source)
+                 VALUES ('hk_v1', ?1, ?2, 1024, 768, '', '1girl, red ribbon', 'bad hands', 'novelai', 'png')",
+                rusqlite::params![vec![9u8; 64], r#"{"path":"C:\\should_not_backfill.png","width":1,"height":1}"#],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO cache (hash_key, thumbnail, metadata, width, height, path, searchable_prompt, searchable_negative_prompt, searchable_source, metadata_source)
+                 VALUES ('hk_legacy_empty', ?1, '{}', 512, 512, 'C:\\legacy.jpg', '', '', '', 'None')",
+                rusqlite::params![vec![7u8; 16]],
+            )
+            .unwrap();
+            conn.execute("PRAGMA user_version = 1", []).unwrap();
+
+            init_cache_schema_ddl(&conn).unwrap();
+            assert!(
+                !index_exists(&conn),
+                "既存行を持つ DB では起動時 DDL でカバリングインデックスを同期構築しないこと"
+            );
+
+            let migrated = migrate_cache_db(&mut conn).unwrap();
+            assert!(migrated, "v1 -> v2 マイグレーションが実行されること");
+            let ver: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            assert_eq!(ver, CURRENT_CACHE_DB_VERSION);
+            assert!(index_exists(&conn), "v1 -> v2 移行後に idx_cache_lookup_cover_v1 が存在すること");
+
+            let unchanged_path: String = conn
+                .query_row("SELECT path FROM cache WHERE hash_key = 'hk_v1'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(
+                unchanged_path, "",
+                "v1 -> v2 移行では v0 -> v1 のレガシーバックフィルが再実行されないこと"
+            );
+
+            assert!(!migrate_cache_db(&mut conn).unwrap(), "v2 到達後は再実行されないこと");
+
+            // 2. 同梱 SQLite で build_cache_lookup_query(..., true) が COVERING INDEX を使用すること
+            let plan_sql = format!("EXPLAIN QUERY PLAN {}", build_cache_lookup_query(3, true));
+            let mut stmt = conn.prepare(&plan_sql).unwrap();
+            let details: Vec<String> = stmt
+                .query_map(["a", "b", "c"], |r| r.get::<_, String>(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert!(
+                details.iter().any(|d| d.contains("COVERING INDEX") && d.contains(CACHE_LOOKUP_COVER_INDEX_NAME)),
+                "EXPLAIN QUERY PLAN が COVERING INDEX idx_cache_lookup_cover_v1 を選ぶこと: {:?}",
+                details
+            );
+        }
+
+        // 3. カバリングインデックス有無の双方で同一結果となり、900 件超チャンク（Cached + Plain）も正しく処理されること
+        {
+            let mut conn = pool.get().unwrap();
+            let tx = conn.transaction().unwrap();
+            {
+                let mut ins = tx
+                    .prepare(
+                        "INSERT INTO cache (hash_key, thumbnail, metadata, width, height, path, searchable_prompt, metadata_source)
+                         VALUES (?1, ?2, '{}', ?3, ?4, ?5, ?6, 'png')",
+                    )
+                    .unwrap();
+                for i in 0..903usize {
+                    ins.execute(rusqlite::params![
+                        format!("bulk_{:04}", i),
+                        vec![1u8; 4],
+                        (100 + i) as i64,
+                        (200 + i) as i64,
+                        format!("C:\\bulk\\{:04}.png", i),
+                        format!("tag_{:04}", i),
+                    ])
+                    .unwrap();
+                }
+            }
+            tx.commit().unwrap();
+        }
+
+        let make_files = || {
+            let mut files = Vec::with_capacity(905);
+            let mut map = std::collections::HashMap::with_capacity(905);
+            let mut push_one = |hk: &str, name: &str| {
+                let idx = files.len();
+                files.push(Arc::new(ImageFile {
+                    name: name.to_string(),
+                    ext: ".png".into(),
+                    path: format!("C:\\{}", name),
+                    size: 10,
+                    mtime: 1,
+                    ctime: 1,
+                    has_thumbnail_cache: false,
+                    width: 0,
+                    height: 0,
+                    prompt: String::new(),
+                    negative_prompt: String::new(),
+                    source: String::new(),
+                    meta_loaded: false,
+                    search_text: String::new(),
+                    unified_search_text: name.to_lowercase(),
+                    hash_key: hk.into(),
+                }));
+                map.insert(hk.to_string(), idx);
+            };
+            push_one("hk_v1", "V1.png");
+            push_one("hk_legacy_empty", "legacy.jpg");
+            for i in 0..903usize {
+                push_one(&format!("bulk_{:04}", i), &format!("{:04}.png", i));
+            }
+            (files, map)
+        };
+
+        let (mut files_cover, map_cover) = make_files();
+        let used_cover = apply_cached_metadata_to_files_core(&mut files_cover, &map_cover, &pool, true);
+        assert!(used_cover);
+        assert_eq!(files_cover.iter().filter(|f| f.has_thumbnail_cache).count(), 905);
+        assert!(files_cover[0].meta_loaded);
+        assert_eq!(files_cover[0].prompt, "1girl, red ribbon");
+        assert_eq!(files_cover[0].negative_prompt, "bad hands");
+        assert_eq!(files_cover[0].source, "novelai");
+        assert_eq!(files_cover[0].unified_search_text, "v1.png 1girl, red ribbon bad hands novelai");
+        assert!(!files_cover[1].meta_loaded, "レガシー空キャッシュ行は meta_loaded=false のまま維持されること");
+        assert_eq!(files_cover[904].width, 1002);
+
+        // インデックスを削除した状態（移行完了前）では自動フォールバックし、同一結果を返すこと
+        {
+            let conn = pool.get().unwrap();
+            conn.execute(&format!("DROP INDEX {}", CACHE_LOOKUP_COVER_INDEX_NAME), []).unwrap();
+        }
+        let (mut files_plain, map_plain) = make_files();
+        let used_plain = apply_cached_metadata_to_files_core(&mut files_plain, &map_plain, &pool, true);
+        assert!(!used_plain);
+        assert_eq!(files_plain.iter().filter(|f| f.has_thumbnail_cache).count(), 905);
+        assert_eq!(files_plain[0].unified_search_text, files_cover[0].unified_search_text);
+        assert_eq!(files_plain[1].meta_loaded, files_cover[1].meta_loaded);
+        assert_eq!(files_plain[904].width, files_cover[904].width);
+    }
+
+    #[test]
+    fn test_cache_db_migration_v2_to_v3_narrow_cover_index_and_deferred_search_hydration() {
+        use std::sync::Arc;
+        let has_index = |conn: &rusqlite::Connection, name: &str| -> bool {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1)",
+                rusqlite::params![name],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+
+        let state = create_test_app_state(r"C:\deferred");
+        {
+            let mut conn = state.db_conn.get().unwrap();
+            conn.execute(
+                "CREATE VIRTUAL TABLE cache_fts USING fts5(hash_key UNINDEXED, searchable_prompt, searchable_negative_prompt, searchable_source)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE INDEX idx_cache_lookup_cover_v1 ON cache (hash_key, (thumbnail IS NOT NULL), (metadata IS NOT NULL), width, height, searchable_prompt, searchable_negative_prompt, searchable_source, metadata_source)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO cache (hash_key, thumbnail, metadata, width, height, path, searchable_prompt, searchable_negative_prompt, searchable_source, metadata_source)
+                 VALUES ('k_prompt', ?1, '{}', 832, 1216, 'C:\\deferred\\a.png', '1girl, crimson coat', 'lowres', 'novelai', 'PNG Chunks')",
+                rusqlite::params![vec![1u8; 32]],
+            )
+            .unwrap();
+            let rid_prompt = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO cache_fts(rowid, hash_key, searchable_prompt, searchable_negative_prompt, searchable_source)
+                 VALUES (?1, 'k_prompt', '1girl, crimson coat', 'lowres', 'novelai')",
+                rusqlite::params![rid_prompt],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO cache (hash_key, thumbnail, metadata, width, height, path, searchable_prompt, searchable_negative_prompt, searchable_source, metadata_source)
+                 VALUES ('k_null_cols', ?1, '{}', 640, 480, 'C:\\deferred\\b.png', NULL, NULL, NULL, NULL)",
+                rusqlite::params![vec![2u8; 16]],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO cache (hash_key, thumbnail, metadata, width, height, path, searchable_prompt, searchable_negative_prompt, searchable_source, metadata_source)
+                 VALUES ('k_none_with_prompt', ?1, '{}', 512, 512, 'C:\\deferred\\c.png', 'solo', '', '', 'None')",
+                rusqlite::params![vec![3u8; 16]],
+            )
+            .unwrap();
+            conn.execute("PRAGMA user_version = 2", []).unwrap();
+
+            assert!(has_index(&conn, CACHE_LOOKUP_COVER_INDEX_V1_NAME));
+            assert!(!has_index(&conn, CACHE_LOOKUP_COVER_INDEX_NAME));
+            assert!(migrate_cache_db(&mut conn).unwrap());
+            let ver: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            assert_eq!(ver, CURRENT_CACHE_DB_VERSION);
+            assert!(has_index(&conn, CACHE_LOOKUP_COVER_INDEX_NAME), "v3 移行後に idx_cache_lookup_cover_v2 が作成されること");
+            assert!(!has_index(&conn, CACHE_LOOKUP_COVER_INDEX_V1_NAME), "v3 移行後に旧 idx_cache_lookup_cover_v1 が削除されること");
+            assert!(!migrate_cache_db(&mut conn).unwrap());
+
+            let plan_sql = format!("EXPLAIN QUERY PLAN {}", build_cache_lookup_query(3, true));
+            let mut stmt = conn.prepare(&plan_sql).unwrap();
+            let details: Vec<String> = stmt
+                .query_map(["a", "b", "c"], |r| r.get::<_, String>(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert!(
+                details.iter().any(|d| d.contains("COVERING INDEX") && d.contains(CACHE_LOOKUP_COVER_INDEX_NAME)),
+                "EXPLAIN QUERY PLAN が幅狭 COVERING INDEX を選ぶこと: {:?}",
+                details
+            );
+        }
+
+        let mk = |hk: &str, name: &str| {
+            Arc::new(ImageFile {
+                name: name.to_string(),
+                ext: ".png".into(),
+                path: format!("C:\\deferred\\{}", name),
+                size: 10,
+                mtime: 1,
+                ctime: 1,
+                has_thumbnail_cache: false,
+                width: 0,
+                height: 0,
+                prompt: String::new(),
+                negative_prompt: String::new(),
+                source: String::new(),
+                meta_loaded: false,
+                search_text: String::new(),
+                unified_search_text: name.to_lowercase(),
+                hash_key: hk.into(),
+            })
+        };
+        let mut files = vec![
+            mk("k_prompt", "a.png"),
+            mk("k_null_cols", "b.png"),
+            mk("k_none_with_prompt", "c.png"),
+        ];
+        let mut map = std::collections::HashMap::new();
+        map.insert("k_prompt".to_string(), 0);
+        map.insert("k_null_cols".to_string(), 1);
+        map.insert("k_none_with_prompt".to_string(), 2);
+
+        // include_search_text = false では幅狭インデックスのみ引き、prompt は未充填のまま meta_loaded を正確に確定すること
+        let used_cover = apply_cached_metadata_to_files_core(&mut files, &map, &state.db_conn, false);
+        assert!(used_cover);
+        assert!(files[0].has_thumbnail_cache && files[0].meta_loaded && files[0].prompt.is_empty());
+        assert!(files[1].meta_loaded, "metadata_source=NULL / searchable_prompt=NULL はレガシー空扱いにならないこと");
+        assert!(files[2].meta_loaded, "metadata_source='None' でも searchable_prompt 非空なら meta_loaded=true であること");
+
+        // 検索実行時に cache_fts からオンデマンド充填され、プロンプト語でヒットすること
+        *state.all_files.write() = files.clone();
+        *state.filtered_files.write() = files;
+        state.normal_search_hydrated.store(false, std::sync::atomic::Ordering::Release);
+        *state.search_query.write() = "crimson".to_string();
+        let matched = apply_filters_and_sort(None, &state);
+        assert_eq!(matched, 1);
+        assert!(state.normal_search_hydrated.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(state.filtered_files.read()[0].name, "a.png");
+        assert_eq!(state.all_files.read()[0].prompt, "1girl, crimson coat");
+        assert_eq!(state.all_files.read()[2].prompt, "solo", "cache_fts 未同期行は cache フォールバックで充填されること");
+    }
+
     /// Phase 2-3 & Phase 3-1: スマートフォルダのファイル一覧でプロンプト・モデル名の検索語が
     /// apply_filters_and_sort で絞り込め、かつ移動後のリストで should_update_viewer_list が正しく更新判定を行うこと
     #[test]
@@ -12215,5 +13357,78 @@ mod viewer_tests {
         // 3. ヌルポインタ安全チェック
         let null_res = unsafe { set_are_browser_accelerator_keys_disabled_raw(std::ptr::null_mut()) };
         assert!(null_res.is_err());
+    }
+
+    #[test]
+    fn test_scan_directory_media_entries_initializes_unified_search_text() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        std::fs::write(temp_dir.path().join("A_Sample.PNG"), b"dummy").unwrap();
+        std::fs::write(temp_dir.path().join("b.jpg"), b"dummy").unwrap();
+        std::fs::write(temp_dir.path().join("ignore.txt"), b"dummy").unwrap();
+        let dir_str = temp_dir.path().to_string_lossy().to_string();
+
+        let plain_files = scan_directory_media_entries(&dir_str);
+        assert_eq!(plain_files.len(), 2);
+        // 背景メタデータ解析の遅延中もファイル名検索が機能するよう初期 unified_search_text にファイル名小文字が入ること
+        assert!(plain_files.iter().any(|f| f.unified_search_text == "a_sample.png"));
+        assert!(plain_files.iter().any(|f| f.unified_search_text == "b.jpg"));
+    }
+
+    #[test]
+    fn test_compute_background_pool_threads_and_isolation() {
+        assert_eq!(compute_background_pool_threads(0), 1);
+        assert_eq!(compute_background_pool_threads(1), 1);
+        assert_eq!(compute_background_pool_threads(2), 1);
+        assert_eq!(compute_background_pool_threads(4), 2);
+        assert_eq!(compute_background_pool_threads(16), 2);
+
+        let val = run_on_background_pool(|| {
+            use rayon::prelude::*;
+            let sum: usize = (1..=16).into_par_iter().sum();
+            (sum, std::thread::current().name().unwrap_or("").to_string())
+        });
+        assert_eq!(val.0, 136);
+        assert!(val.1.starts_with("veloce-bg-"), "背景専用スレッド名であること: {}", val.1);
+    }
+
+    #[test]
+    fn test_decide_metadata_bg_control_priority_and_cancel() {
+        // 1. 世代不一致・ディレクトリ不一致は最優先で Stop
+        assert_eq!(
+            decide_metadata_bg_control(1, 2, "C:\\a", "C:\\a", 0, 0, 5000, 5000, 1500, 1000, true),
+            MetadataBgControl::Stop
+        );
+        assert_eq!(
+            decide_metadata_bg_control(1, 1, "C:\\b", "C:\\a", 0, 0, 5000, 5000, 1500, 1000, true),
+            MetadataBgControl::Stop
+        );
+        // 2. フォルダ本体読み込み中は検索要求があっても Wait
+        assert_eq!(
+            decide_metadata_bg_control(1, 1, "C:\\a", "C:\\a", 1, 0, 5000, 5000, 1500, 1000, true),
+            MetadataBgControl::Wait
+        );
+        // 3. 初期遅延未達・表示中サムネイル稼働中・静穏期間未達は Wait
+        assert_eq!(
+            decide_metadata_bg_control(1, 1, "C:\\a", "C:\\a", 0, 0, 1499, 5000, 1500, 1000, false),
+            MetadataBgControl::Wait
+        );
+        assert_eq!(
+            decide_metadata_bg_control(1, 1, "C:\\a", "C:\\a", 0, 1, 5000, 5000, 1500, 1000, false),
+            MetadataBgControl::Wait
+        );
+        assert_eq!(
+            decide_metadata_bg_control(1, 1, "C:\\a", "C:\\a", 0, 0, 5000, 999, 1500, 1000, false),
+            MetadataBgControl::Wait
+        );
+        // 4. 全条件クリアで Run
+        assert_eq!(
+            decide_metadata_bg_control(1, 1, "C:\\a", "C:\\a", 0, 0, 1500, 1000, 1500, 1000, false),
+            MetadataBgControl::Run
+        );
+        // 5. 検索要求ありなら初期遅延・静穏待機をバイパスして Run
+        assert_eq!(
+            decide_metadata_bg_control(1, 1, "C:\\a", "C:\\a", 0, 2, 10, 0, 1500, 1000, true),
+            MetadataBgControl::Run
+        );
     }
 }

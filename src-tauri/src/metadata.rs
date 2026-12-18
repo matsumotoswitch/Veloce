@@ -237,7 +237,8 @@ pub(crate) fn commit_pending_metadata_batch(
         return Ok(1);
     }
 
-    let tx = conn.transaction()?;
+    // WAL モード下で読み取りから書き込みへの昇格競合（busy_timeout を待たない即時 SQLITE_BUSY）を防ぐため IMMEDIATE で開始する
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     {
         let mut stmt = tx.prepare_cached(
             "INSERT INTO cache (hash_key, metadata, width, height, path, size, mtime, ctime, last_accessed, searchable_prompt, searchable_negative_prompt, searchable_source, metadata_source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)

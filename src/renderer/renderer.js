@@ -2549,6 +2549,18 @@ document.addEventListener('contextmenu', (e) => {
 // ============================================================================
 
 window.addEventListener('DOMContentLoaded', async () => {
+  // SettingsStore.init と独立しているローカルメディアサーバー情報の取得を先に並列開始し、
+  // 起動時の直列 IPC ラウンドトリップ（3往復 -> 1往復）を削減する
+  const videoServerPortPromise = (window.veloceAPI && window.veloceAPI.getVideoServerPort)
+    ? Promise.resolve(window.veloceAPI.getVideoServerPort()).catch((e) => {
+        console.warn("Failed to get video server port", e);
+        return undefined;
+      })
+    : Promise.resolve(undefined);
+  const videoServerTokenPromise = (window.veloceAPI && window.veloceAPI.getVideoServerToken)
+    ? Promise.resolve(window.veloceAPI.getVideoServerToken()).catch(() => undefined)
+    : Promise.resolve(undefined);
+
   // 1. SQLite設定DBを起動時4条件に基づいて初期化・調停（すべての設定・タブ復元の前提）
   if (window.SettingsStore) {
     try {
@@ -2603,15 +2615,15 @@ window.addEventListener('DOMContentLoaded', async () => {
   resetWindowScroll();
   window.addEventListener('scroll', resetWindowScroll, { passive: false });
 
-  try {
-    if (window.veloceAPI && window.veloceAPI.getVideoServerPort) {
-      window.videoServerPort = await window.veloceAPI.getVideoServerPort();
-      if (window.veloceAPI.getVideoServerToken) {
-        window.videoServerToken = await window.veloceAPI.getVideoServerToken();
-      }
+  const [resolvedVideoPort, resolvedVideoToken] = await Promise.all([
+    videoServerPortPromise,
+    videoServerTokenPromise
+  ]);
+  if (resolvedVideoPort !== undefined) {
+    window.videoServerPort = resolvedVideoPort;
+    if (resolvedVideoToken !== undefined) {
+      window.videoServerToken = resolvedVideoToken;
     }
-  } catch (e) {
-    console.warn("Failed to get video server port", e);
   }
   window.__TAURI__.event.listen('precache-progress', (event) => {
     const [current, total] = event.payload;
@@ -2659,7 +2671,8 @@ window.addEventListener('DOMContentLoaded', async () => {
     showNotification
   });
 
-  renderFavorites();
+  // renderFavorites() は checkBookmarkOverflow() で scrollWidth を読み強制同期レイアウトを誘発するため、
+  // レイアウト適用および初期 loadDirectory 発行後の遅延初期化フェーズで実行する
 
   initNav({
     refreshFileList,
@@ -2739,9 +2752,11 @@ window.addEventListener('DOMContentLoaded', async () => {
     });
   }
 
+  let ratingsLoadedFromEvent = false;
   if (window.veloceAPI.onRatingsLoaded) {
     window.veloceAPI.onRatingsLoaded((ratings) => {
       if (ratings) {
+        ratingsLoadedFromEvent = true;
         appState.ratings = ratings;
         uiManager.renderAll();
       }
@@ -2992,8 +3007,15 @@ window.addEventListener('DOMContentLoaded', async () => {
   }
 
   // テーマの初期化と切り替え制御
+  // <head> のインラインスクリプトで既に同一テーマ属性が適用済みの場合は、
+  // applyTheme 内の同期レイアウト再計算（offsetHeight）を省略して状態のみ同期する
   const savedTheme = getSetting('theme') === 'light' ? 'light' : 'dark';
-  uiManager.applyTheme(savedTheme);
+  const currentDomIsLight = document.documentElement.getAttribute('data-theme') === 'light';
+  if ((savedTheme === 'light') !== currentDomIsLight) {
+    uiManager.applyTheme(savedTheme);
+  } else {
+    appState.theme = savedTheme;
+  }
 
   const themeToggleBtn = document.getElementById('titlebar-theme-toggle');
   if (themeToggleBtn) {
@@ -3209,47 +3231,71 @@ window.addEventListener('DOMContentLoaded', async () => {
     }
   };
 
-  const tagFrequencyClearBtn = document.getElementById('tag-frequency-clear-btn');
-  if (tagFrequencyClearBtn) {
-    tagFrequencyClearBtn.innerHTML = UIManager.ICONS.ERASER;
-    uiManager.bindTooltip(tagFrequencyClearBtn, 'タグの選択をすべて解除');
-  }
-
-  tagFrequencyController = createTagFrequencyController({
-    listEl: document.getElementById('tag-frequency-list'),
-    clearBtn: tagFrequencyClearBtn,
-    getSearchQuery: () => (uiManager.elements.searchBar ? uiManager.elements.searchBar.value : appState.searchQuery) || '',
-    fetchTagFrequencies: async () => {
-      if (window.veloceAPI && typeof window.veloceAPI.getTagFrequencies === 'function') {
-        return await window.veloceAPI.getTagFrequencies();
-      }
-      return [];
-    },
-    onToggleTag: (tag, rowEl) => {
-      applyTagFilterToggle(tag, 'include', rowEl);
-    },
-    onClearTags: (nextQuery, _removedCount, btnEl) => {
-      if (uiManager.elements.searchBar) {
-        uiManager.elements.searchBar.value = nextQuery;
-      }
-      appState.searchQuery = nextQuery;
-      updateFilterIndicator();
-      if (tagFrequencyController) {
-        tagFrequencyController.updateSelectionHighlight(nextQuery);
-      }
-      scheduleRefresh(true);
-
-      if (typeof uiManager !== 'undefined' && uiManager) {
-        uiManager.showToast('タグの選択を解除しました', 3000, null, 'success');
-        if (btnEl) {
-          uiManager.applyGlowEffect(btnEl);
-        }
-        if (typeof uiManager.hideCustomTooltip === 'function') {
-          uiManager.hideCustomTooltip();
-        }
-      }
+  const setupDeferredTagAndStyleHandlers = () => {
+    const tagFrequencyClearBtn = document.getElementById('tag-frequency-clear-btn');
+    if (tagFrequencyClearBtn) {
+      tagFrequencyClearBtn.innerHTML = UIManager.ICONS.ERASER;
+      uiManager.bindTooltip(tagFrequencyClearBtn, 'タグの選択をすべて解除');
     }
-  });
+
+    tagFrequencyController = createTagFrequencyController({
+      listEl: document.getElementById('tag-frequency-list'),
+      clearBtn: tagFrequencyClearBtn,
+      getSearchQuery: () => (uiManager.elements.searchBar ? uiManager.elements.searchBar.value : appState.searchQuery) || '',
+      fetchTagFrequencies: async () => {
+        if (window.veloceAPI && typeof window.veloceAPI.getTagFrequencies === 'function') {
+          return await window.veloceAPI.getTagFrequencies();
+        }
+        return [];
+      },
+      onToggleTag: (tag, rowEl) => {
+        applyTagFilterToggle(tag, 'include', rowEl);
+      },
+      onClearTags: (nextQuery, _removedCount, btnEl) => {
+        if (uiManager.elements.searchBar) {
+          uiManager.elements.searchBar.value = nextQuery;
+        }
+        appState.searchQuery = nextQuery;
+        updateFilterIndicator();
+        if (tagFrequencyController) {
+          tagFrequencyController.updateSelectionHighlight(nextQuery);
+        }
+        scheduleRefresh(true);
+
+        if (typeof uiManager !== 'undefined' && uiManager) {
+          uiManager.showToast('タグの選択を解除しました', 3000, null, 'success');
+          if (btnEl) {
+            uiManager.applyGlowEffect(btnEl);
+          }
+          if (typeof uiManager.hideCustomTooltip === 'function') {
+            uiManager.hideCustomTooltip();
+          }
+        }
+      }
+    });
+    if (appState.totalCount > 0) {
+      tagFrequencyController.refresh({ resetExpand: true });
+    }
+
+    // チップ用スタイル注入は初期スタイル再計算を loadDirectory 発行前と競合させないよう遅延実行する
+    if (!document.getElementById('veloce-global-tag-style')) {
+      const globalTagStyle = document.createElement('style');
+      globalTagStyle.id = 'veloce-global-tag-style';
+      globalTagStyle.textContent = `
+        .prompt-tag, .diff-tag {
+          cursor: pointer !important;
+          display: inline-block !important;
+          transition: all 0.2s !important;
+        }
+        .prompt-tag:hover, .diff-tag:hover {
+          opacity: 0.85 !important;
+          transform: scale(1.05) !important;
+          background-color: var(--accent-hover-tint) !important;
+        }
+      `;
+      document.head.appendChild(globalTagStyle);
+    }
+  };
 
   if (uiManager.elements.searchBar) {
     setupSearchBarEvents(uiManager.elements.searchBar, {
@@ -3413,111 +3459,67 @@ window.addEventListener('DOMContentLoaded', async () => {
     });
   }
 
-  // D&Dの受け入れ範囲を広げるため、リストではなくセクション全体を取得
-  const favListElement = document.getElementById('bookmark-list');
-  if (favListElement) {
-    initFavoritesDnd(favListElement, {
-      renderFavorites,
-      showNotification
-    });
+  // D&D・モーダル・データフォルダ通知・ツリー・スマートフォルダ・レーティング同期は
+  // 初期フォルダ一覧の loadDirectory 発行後に非ブロッキングで実行する
+  const setupDeferredFavoritesAndPanels = () => {
+    renderFavorites();
 
-    favListElement.addEventListener('click', async (e) => {
-      const itemDiv = e.target.closest('.bookmark-item');
-      if (!itemDiv) return;
+    const favListElement = document.getElementById('bookmark-list');
+    if (favListElement) {
+      initFavoritesDnd(favListElement, {
+        renderFavorites,
+        showNotification
+      });
 
-      const path = itemDiv.dataset.path;
-      appState.selection.clear();
-      appState.selectedIndex = -1;
-      uiManager.updateSelectionUI();
+      favListElement.addEventListener('click', async (e) => {
+        const itemDiv = e.target.closest('.bookmark-item');
+        if (!itemDiv) return;
 
-      if (window.veloceAPI.loadDirectory) {
-        const activeTab = appState.tabs[appState.activeTabIndex];
-        if (activeTab) {
-          activeTab.path = path;
-          activeTab.name = getTabNameForPath(path);
-          activeTab.scrollTop = 0;
-          appState.currentDirectory = path;
-          setSetting('currentDirectory', appState.currentDirectory);
-          uiManager.renderTabs();
-          saveTabsState();
+        const path = itemDiv.dataset.path;
+        appState.selection.clear();
+        appState.selectedIndex = -1;
+        uiManager.updateSelectionUI();
 
-          refreshFileList(true);
-          await expandTreeToPath(path);
+        if (window.veloceAPI.loadDirectory) {
+          const activeTab = appState.tabs[appState.activeTabIndex];
+          if (activeTab) {
+            activeTab.path = path;
+            activeTab.name = getTabNameForPath(path);
+            activeTab.scrollTop = 0;
+            appState.currentDirectory = path;
+            setSetting('currentDirectory', appState.currentDirectory);
+            uiManager.renderTabs();
+            saveTabsState();
+
+            refreshFileList(true);
+            await expandTreeToPath(path);
+          }
         }
-      }
-    });
+      });
 
-    favListElement.addEventListener('contextmenu', (e) => {
-      const itemDiv = e.target.closest('.bookmark-item');
-      if (!itemDiv) return;
-      e.preventDefault();
-      e.stopPropagation();
+      favListElement.addEventListener('contextmenu', (e) => {
+        const itemDiv = e.target.closest('.bookmark-item');
+        if (!itemDiv) return;
+        e.preventDefault();
+        e.stopPropagation();
 
-      contextMenuManager.show('favorite', {
-        targetFavoriteId: itemDiv.dataset.id,
-        targetFavoritePath: itemDiv.dataset.path
-      }, e.clientX, e.clientY);
-    });
-  }
+        contextMenuManager.show('favorite', {
+          targetFavoriteId: itemDiv.dataset.id,
+          targetFavoritePath: itemDiv.dataset.path
+        }, e.clientX, e.clientY);
+      });
+    }
 
-  initModalHandlers();
+    initModalHandlers();
+    setupDeferredTagAndStyleHandlers();
+  };
 
-  // 起動時にデータフォルダのフォールバックが発生していれば1回だけ通知する
-  if (window.veloceAPI && window.veloceAPI.getDataFolderStatus) {
-    window.veloceAPI.getDataFolderStatus()
-      .then((status) => {
-        if (status && status.fell_back) {
-          uiManager.showToast(
-            '指定されたデータフォルダが使えないため、既定のフォルダで起動しました',
-            6000,
-            'data-folder-fallback',
-            'warning'
-          );
-        }
-      })
-      .catch((err) => console.error('Failed to get data folder status:', err));
-  }
-
-  updateSortIndicators();
-
-  await refreshTree();
-  initSmartFolders();
-  if (window.veloceAPI && window.veloceAPI.updateSmartFolders) {
-    window.veloceAPI.updateSmartFolders(SmartFolderStore.load()).catch(err => console.error("Failed to sync smart folders on init:", err));
-  }
-
-  // 復元済みタブの表示・スクロール位置を最終同期
-  uiManager.renderTabs();
-  scrollTabIntoView();
-  if (typeof requestAnimationFrame === 'function') {
-    requestAnimationFrame(() => {
-      scrollTabIntoView();
-    });
-  }
-
+  // 復元済みタブの表示を最終同期
   const currentTab = appState.tabs[appState.activeTabIndex];
 
   appState.searchQuery = currentTab.searchQuery || '';
   if (uiManager.elements.searchBar) {
     uiManager.elements.searchBar.value = appState.searchQuery;
-  }
-
-  if (window.veloceAPI.getAllRatings) {
-    const oldRatingsJson = localStorage.getItem('ratings');
-    if (oldRatingsJson) {
-      try {
-        const oldRatings = JSON.parse(oldRatingsJson);
-        if (Object.keys(oldRatings).length > 0 && window.veloceAPI.migrateRatings) {
-          await window.veloceAPI.migrateRatings(oldRatings);
-        }
-      } catch (e) {
-        console.error('Failed to migrate ratings:', e);
-      }
-      localStorage.removeItem('ratings');
-    }
-
-    const dbRatings = await window.veloceAPI.getAllRatings();
-    appState.ratings = dbRatings || {};
   }
 
   const setupCustomSelect = (containerId, valueKey) => {
@@ -3613,22 +3615,8 @@ window.addEventListener('DOMContentLoaded', async () => {
   })();
 
   // ----------------------------------------------------------------------------
-  // GLOBAL TAG LISTENER & CSS INJECTION (covers diff-tag)
+  // GLOBAL TAG LISTENER (covers diff-tag; CSS injection is deferred to setupDeferredTagAndStyleHandlers)
   // ----------------------------------------------------------------------------
-  const globalTagStyle = document.createElement('style');
-  globalTagStyle.textContent = `
-    .prompt-tag, .diff-tag {
-      cursor: pointer !important;
-      display: inline-block !important;
-      transition: all 0.2s !important;
-    }
-    .prompt-tag:hover, .diff-tag:hover {
-      opacity: 0.85 !important;
-      transform: scale(1.05) !important;
-      background-color: var(--accent-hover-tint) !important;
-    }
-  `;
-  document.head.appendChild(globalTagStyle);
 
   // Shift+クリックによるチップ操作時にブラウザ既定のテキスト範囲選択が走らないよう mousedown で抑止する
   document.body.addEventListener('mousedown', (e) => {
@@ -3774,6 +3762,7 @@ window.addEventListener('DOMContentLoaded', async () => {
   }
   updateSortIndicators();
 
+  const isInitialSmartFolder = typeof currentTab.path === 'string' && currentTab.path.startsWith('smart://');
   if (typeof currentTab.path === 'string' && currentTab.path.startsWith('duplicates://')) {
     appState.currentDirectory = currentTab.path;
     setSetting('currentDirectory', appState.currentDirectory);
@@ -3795,13 +3784,17 @@ window.addEventListener('DOMContentLoaded', async () => {
     updateNavButtons();
     renderAddressBar();
 
+    // 初期タブがスマートフォルダの場合のみ、load_directory 前にルール定義をバックエンドへ同期する
+    if (isInitialSmartFolder && window.veloceAPI.updateSmartFolders) {
+      await window.veloceAPI.updateSmartFolders(SmartFolderStore.load()).catch(err => console.error("Failed to sync smart folders on init:", err));
+    }
+
     // 起動時のディレクトリ読み込み前にソート条件をバックエンドへ同期させ、initialChunkが正しくソートされるようにする
     if (window.veloceAPI.setViewParams) {
       await appState.setViewParams(true);
     }
     window.veloceAPI.loadDirectory(currentTab.path);
 
-    await expandTreeToPath(appState.currentDirectory);
     saveTabsState();
     if (typeof requestAnimationFrame === 'function') {
       requestAnimationFrame(() => {
@@ -3809,6 +3802,78 @@ window.addEventListener('DOMContentLoaded', async () => {
       });
     }
   }
+
+  // 初期フォルダ読み込みの IPC 発行を優先するため、左ペイン（ツリー・スマートフォルダ・タグ頻度・お気に入り）、
+  // モーダル、およびレーティング一括同期は初期表示のクリティカルパス外へ遅延して並列実行する
+  const runDeferredStartupInit = async () => {
+    setupDeferredFavoritesAndPanels();
+    initSmartFolders();
+    if (!isInitialSmartFolder && window.veloceAPI && window.veloceAPI.updateSmartFolders) {
+      window.veloceAPI.updateSmartFolders(SmartFolderStore.load()).catch(err => console.error("Failed to sync smart folders on init:", err));
+    }
+    uiManager.renderTabs();
+    scrollTabIntoView();
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => {
+        scrollTabIntoView();
+      });
+    }
+
+    // 起動時にデータフォルダのフォールバックが発生していれば1回だけ通知する
+    if (window.veloceAPI && window.veloceAPI.getDataFolderStatus) {
+      window.veloceAPI.getDataFolderStatus()
+        .then((status) => {
+          if (status && status.fell_back) {
+            uiManager.showToast(
+              '指定されたデータフォルダが使えないため、既定のフォルダで起動しました',
+              6000,
+              'data-folder-fallback',
+              'warning'
+            );
+          }
+        })
+        .catch((err) => console.error('Failed to get data folder status:', err));
+    }
+
+    const treeTask = (async () => {
+      await refreshTree();
+      if (appState.currentDirectory && !appState.currentDirectory.startsWith('duplicates://')) {
+        await expandTreeToPath(appState.currentDirectory);
+      }
+    })();
+
+    const ratingsTask = (async () => {
+      if (!window.veloceAPI.getAllRatings) return;
+      const oldRatingsJson = localStorage.getItem('ratings');
+      if (oldRatingsJson) {
+        try {
+          const oldRatings = JSON.parse(oldRatingsJson);
+          if (Object.keys(oldRatings).length > 0 && window.veloceAPI.migrateRatings) {
+            await window.veloceAPI.migrateRatings(oldRatings);
+            ratingsLoadedFromEvent = false;
+          }
+        } catch (e) {
+          console.error('Failed to migrate ratings:', e);
+        }
+        localStorage.removeItem('ratings');
+      }
+
+      if (!ratingsLoadedFromEvent) {
+        const dbRatings = await window.veloceAPI.getAllRatings();
+        if (dbRatings) {
+          appState.ratings = dbRatings;
+          if (Object.keys(dbRatings).length > 0 && appState.totalCount > 0) {
+            uiManager.renderAll();
+          }
+        }
+      }
+    })();
+
+    await Promise.allSettled([treeTask, ratingsTask]);
+  };
+  setTimeout(() => {
+    runDeferredStartupInit().catch((err) => console.error('[Startup] Deferred init failed:', err));
+  }, 0);
 
   if (window.veloceAPI.onRatingChanged) {
     window.veloceAPI.onRatingChanged((payload) => {

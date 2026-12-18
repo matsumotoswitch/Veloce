@@ -258,20 +258,51 @@ pub(crate) fn fetch_cached_thumbnail_hashes(
     cached
 }
 
+/// 表示中（ビューポート内）サムネイルバッチを FIFO で 1 本ずつ全コア実行するゲート。
+/// 複数バッチ（例: 4 件 × 4 本）が同時にグローバル Rayon プールへ投入された場合、
+/// 相互 Work-Stealing により先頭チャンクの返却が全バッチ完了まで遅延し、
+/// かつ同時 SQLite コミット競合が起きるのを防ぐ。
+static VIEWPORT_BATCH_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+/// 画面外・先読み・再構築（背景）サムネイルバッチを FIFO で 1 本ずつ背景専用プールへ流すゲート。
+static BACKGROUND_BATCH_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
 /// 複数ファイルのサムネイルを Rayon で並列生成し、新規生成分を単一トランザクションで一括保存する。
 ///
-/// - 冒頭で全ファイル分の direct `hash_key` を一括照会（`fetch_cached_thumbnail_hashes`）し、
+/// - 冒頭で全ファイル分の direct `hash_key` を一括照会（`fetch_thumbnail_batch_cache_lookup`）し、
 ///   ヒットしたファイルは並列処理内での DB アクセスなしで URL を組み立てて返す。
 /// - 一括照会に無いファイルのみ `thumbnail_cache_exists`（候補ハッシュ照合）→ 生成の順に進む。
 /// - `is_cancelled` が `true` を返したアイテムは生成を行わず、`cancelled: true` の結果として返す。
 /// - キャッシュヒット時は DB への書き込みを行わない。
 /// - 返却 URL には PRIMARY KEY 直接参照用の `hash` パラメータが付与される。
+#[cfg(test)]
 pub(crate) fn compute_thumbnail_batch(
     files_to_process: Vec<(String, u64)>,
     db_conn: &r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>,
     video_port: u16,
     video_token: &str,
     is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Vec<ThumbnailResult> {
+    compute_thumbnail_batch_with_priority(
+        files_to_process,
+        db_conn,
+        video_port,
+        video_token,
+        is_cancelled,
+        &|| false,
+        false,
+    )
+}
+
+/// 表示中優先譲歩判定（`is_preempted`）および背景専用プール隔離（`is_background`）を含めてバッチ生成を行う内部実装。
+fn compute_thumbnail_batch_with_priority(
+    files_to_process: Vec<(String, u64)>,
+    db_conn: &r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>,
+    video_port: u16,
+    video_token: &str,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+    is_preempted: &(dyn Fn() -> bool + Sync),
+    is_background: bool,
 ) -> Vec<ThumbnailResult> {
     use rayon::prelude::*;
 
@@ -298,92 +329,118 @@ pub(crate) fn compute_thumbnail_batch(
 
     #[cfg(debug_assertions)]
     let t_generate_start = std::time::Instant::now();
-    let computed: Vec<(ThumbnailResult, Option<PendingThumbnailWrite>)> = items_with_hash
-        .into_par_iter()
-        .map(|(file_path, mtime, hash_key)| {
-            if is_cancelled() {
-                return (
-                    ThumbnailResult {
-                        path: file_path,
-                        url: String::new(),
-                        cancelled: true,
-                        commit_failed: false,
-                    },
-                    None,
-                );
-            }
-            let build_url = || {
-                let token_param = if video_token.is_empty() { String::new() } else { format!("&token={}", video_token) };
-                format!(
-                    "http://127.0.0.1:{}/?path={}&mtime={}&thumb=1&hash={}{}",
-                    video_port,
-                    urlencoding::encode(&file_path),
+
+    let run_par = || -> Vec<(ThumbnailResult, Option<PendingThumbnailWrite>, bool)> {
+        items_with_hash
+            .into_par_iter()
+            .map(|(file_path, mtime, hash_key)| {
+                if is_cancelled() || is_preempted() {
+                    return (
+                        ThumbnailResult {
+                            path: file_path,
+                            url: String::new(),
+                            cancelled: true,
+                            commit_failed: false,
+                        },
+                        None,
+                        false,
+                    );
+                }
+                let build_url = || {
+                    let token_param = if video_token.is_empty() { String::new() } else { format!("&token={}", video_token) };
+                    format!(
+                        "http://127.0.0.1:{}/?path={}&mtime={}&thumb=1&hash={}{}",
+                        video_port,
+                        urlencoding::encode(&file_path),
+                        mtime,
+                        hash_key,
+                        token_param
+                    )
+                };
+
+                let exists_in_cache = if cached_hashes.contains(&hash_key) {
+                    true
+                } else {
+                    thumbnail_cache_exists(db_conn, &file_path, mtime, Some(&hash_key))
+                };
+
+                if exists_in_cache {
+                    let url = build_url();
+                    return (
+                        ThumbnailResult {
+                            path: file_path,
+                            url,
+                            cancelled: false,
+                            commit_failed: false,
+                        },
+                        None,
+                        true,
+                    );
+                }
+
+                // 既に content_hash_ver = 1 で保存済みかつ mtime が一致する行では、サイズも一致すればハッシュ再計算を省略する
+                let skip_hash_if_size_eq = verified_content_hashes
+                    .get(&hash_key)
+                    .and_then(|&(row_mtime, row_size)| {
+                        if row_mtime == mtime && row_size > 0 {
+                            Some(row_size)
+                        } else {
+                            None
+                        }
+                    });
+
+                if let Some(pending) = generate_pending_thumbnail_no_clone_with_hash_guard(
+                    &file_path,
                     mtime,
-                    hash_key,
-                    token_param
-                )
-            };
-
-            if cached_hashes.contains(&hash_key) || thumbnail_cache_exists(db_conn, &file_path, mtime, Some(&hash_key)) {
-                let url = build_url();
-                return (
-                    ThumbnailResult {
-                        path: file_path,
-                        url,
-                        cancelled: false,
-                        commit_failed: false,
-                    },
-                    None,
-                );
-            }
-
-            // 既に content_hash_ver = 1 で保存済みかつ mtime が一致する行では、サイズも一致すればハッシュ再計算を省略する
-            let skip_hash_if_size_eq = verified_content_hashes
-                .get(&hash_key)
-                .and_then(|&(row_mtime, row_size)| {
-                    if row_mtime == mtime && row_size > 0 {
-                        Some(row_size)
-                    } else {
-                        None
-                    }
-                });
-
-            if let Some(pending) = generate_pending_thumbnail_no_clone_with_hash_guard(
-                &file_path,
-                mtime,
-                Some(&hash_key),
-                skip_hash_if_size_eq,
-            ) {
-                let url = build_url();
-                (
-                    ThumbnailResult {
-                        path: file_path,
-                        url,
-                        cancelled: false,
-                        commit_failed: false,
-                    },
-                    Some(pending),
-                )
-            } else {
-                (
-                    ThumbnailResult {
-                        path: file_path,
-                        url: String::new(),
-                        cancelled: false,
-                        commit_failed: false,
-                    },
-                    None,
-                )
-            }
-        })
-        .collect();
+                    Some(&hash_key),
+                    skip_hash_if_size_eq,
+                ) {
+                    let url = build_url();
+                    (
+                        ThumbnailResult {
+                            path: file_path,
+                            url,
+                            cancelled: false,
+                            commit_failed: false,
+                        },
+                        Some(pending),
+                        false,
+                    )
+                } else {
+                    (
+                        ThumbnailResult {
+                            path: file_path,
+                            url: String::new(),
+                            cancelled: false,
+                            commit_failed: false,
+                        },
+                        None,
+                        false,
+                    )
+                }
+            })
+            .collect()
+    };
+    let computed = if is_background {
+        crate::run_on_background_pool(run_par)
+    } else {
+        run_par()
+    };
     #[cfg(debug_assertions)]
     let generate_ms = t_generate_start.elapsed().as_secs_f64() * 1000.0;
 
     let mut results = Vec::with_capacity(computed.len());
     let mut pending_writes = Vec::new();
     let mut pending_result_indices = Vec::new();
-    for (res, pending_opt) in computed {
+    #[cfg(debug_assertions)]
+    let mut cached_count = 0usize;
+    for (res, pending_opt, is_cached) in computed {
+        #[cfg(debug_assertions)]
+        if is_cached {
+            cached_count += 1;
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = is_cached;
         let idx = results.len();
         results.push(res);
         if let Some(p) = pending_opt {
@@ -416,30 +473,35 @@ pub(crate) fn compute_thumbnail_batch(
         }
     }
     #[cfg(debug_assertions)]
-    {
-        let commit_ms = t_commit_start.elapsed().as_secs_f64() * 1000.0;
-        let total_ms = t_total_start.elapsed().as_secs_f64() * 1000.0;
-        let cached_count = results.iter().filter(|r| !r.url.is_empty()).count().saturating_sub(if commit_ok { pending_writes.len() } else { 0 });
-        println!(
-            "[Veloce: PERF] thumbnail_batch len={} cached={} generated={} commit={} db_lookup={:.2}ms generate={:.2}ms commit_time={:.2}ms total={:.2}ms",
-            results.len(),
-            cached_count,
-            pending_writes.len(),
-            if commit_ok { "ok" } else { "err" },
-            db_lookup_ms,
-            generate_ms,
-            commit_ms,
-            total_ms
-        );
-    }
+    println!(
+        "[Veloce: PERF] thumbnail_batch len={} cached={} generated={} commit={} db_lookup={:.2}ms generate={:.2}ms commit_time={:.2}ms total={:.2}ms",
+        results.len(),
+        cached_count,
+        pending_writes.len(),
+        if commit_ok { "ok" } else { "err" },
+        db_lookup_ms,
+        generate_ms,
+        t_commit_start.elapsed().as_secs_f64() * 1000.0,
+        t_total_start.elapsed().as_secs_f64() * 1000.0
+    );
 
     results
 }
 
+#[cfg(test)]
 pub(crate) fn generate_thumbnail_batch_inner(
     state: &AppState,
     file_paths: Vec<String>,
     start_epoch: u64,
+) -> Vec<ThumbnailResult> {
+    generate_thumbnail_batch_inner_with_priority(state, file_paths, start_epoch, false)
+}
+
+fn generate_thumbnail_batch_inner_with_priority(
+    state: &AppState,
+    file_paths: Vec<String>,
+    start_epoch: u64,
+    is_background: bool,
 ) -> Vec<ThumbnailResult> {
     if file_paths.is_empty() {
         return Vec::new();
@@ -449,12 +511,15 @@ pub(crate) fn generate_thumbnail_batch_inner(
         return Vec::new();
     }
     let is_cancelled = move || current_thumbnail_batch_epoch() != start_epoch;
-    compute_thumbnail_batch(
+    let is_preempted = move || is_background && crate::viewport_thumbnail_active_count() > 0;
+    compute_thumbnail_batch_with_priority(
         files_to_process,
         &state.db_conn,
         state.video_server_port,
         &state.video_server_token,
         &is_cancelled,
+        &is_preempted,
+        is_background,
     )
 }
 
@@ -463,19 +528,56 @@ pub(crate) async fn generate_thumbnail_batch(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     file_paths: Vec<String>,
+    priority: Option<String>,
 ) -> Result<Vec<ThumbnailResult>, String> {
     if file_paths.is_empty() {
         return Ok(Vec::new());
     }
 
+    let is_background = matches!(priority.as_deref(), Some("background"));
     // 呼び出し時点の世代を記録し、フォルダ切り替え後は未着手アイテムの生成を打ち切る
     let start_epoch = current_thumbnail_batch_epoch();
     let _fg_guard = crate::ForegroundLoadGuard::acquire();
+    // 表示中バッチは ViewportThumbGuard を保持して背景メタデータ解析・背景先読みへ即座に譲歩を通知する
+    let _vp_guard = if !is_background {
+        Some(crate::ViewportThumbGuard::acquire())
+    } else {
+        None
+    };
+
+    // 同一優先度内を FIFO で 1 バッチずつ実行し、相互 Work-Stealing による先頭表示遅延と同時コミット競合を防ぐ
+    let gate = if is_background {
+        &BACKGROUND_BATCH_GATE
+    } else {
+        &VIEWPORT_BATCH_GATE
+    };
+    let _permit = gate.acquire().await.map_err(|e| e.to_string())?;
+
+    // ゲート待機中にフォルダ切替または表示中バッチ割り込みが発生した場合は spawn_blocking を省略して即時返却する
+    let aborted_by_epoch = current_thumbnail_batch_epoch() != start_epoch;
+    let aborted_by_preempt = !aborted_by_epoch && is_background && crate::viewport_thumbnail_active_count() > 0;
+    if aborted_by_epoch || aborted_by_preempt {
+        return Ok(file_paths
+            .into_iter()
+            .map(|path| ThumbnailResult {
+                path,
+                url: String::new(),
+                cancelled: true,
+                commit_failed: false,
+            })
+            .collect());
+    }
+
     let app_handle = app.clone();
     let results = tokio::task::spawn_blocking(move || {
         use tauri::Manager;
         let state = app_handle.state::<AppState>();
-        generate_thumbnail_batch_inner(&state, file_paths, start_epoch)
+        generate_thumbnail_batch_inner_with_priority(
+            &state,
+            file_paths,
+            start_epoch,
+            is_background,
+        )
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -603,21 +705,39 @@ thread_local! {
     /// サムネイル生成用の fast_image_resize::Resizer インスタンス（内部作業バッファをスレッドローカルで再利用）
     static THUMB_RESIZER: std::cell::RefCell<fast_image_resize::Resizer> =
         std::cell::RefCell::new(fast_image_resize::Resizer::new());
+    /// 縮小後ピクセル（最大 384x384x4）用の再利用バッファ（毎回のヒープ確保とゼロ初期化を回避）
+    static THUMB_DST_BUFFER: std::cell::RefCell<Vec<u8>> =
+        std::cell::RefCell::new(Vec::new());
+    /// 実質不透明 RGBA8 を JPEG エンコードへ渡す際の RGB8 詰め替え用再利用バッファ
+    static THUMB_RGB_BUFFER: std::cell::RefCell<Vec<u8>> =
+        std::cell::RefCell::new(Vec::new());
 }
 
 /// RGBA8 ピクセルバッファが実質的に不透明（すべてのピクセルで alpha >= 254）であるかを判定する。
 /// NovelAI 等の PNG 画像は視覚的に不透明であっても RGBA8 で出力されたり、Stealth PNGInfo の格納により
 /// アルファチャンネル最下位ビットのみが 254〜255 に変調されているケースが多い。
-/// これらを判別して JPEG エンコードへ誘導することで、サムネイルのデータサイズとエンコード時間を削減する。
+/// 全バイトが `{254, 255}`（上位 7 ビットがすべて 1）であることはビット AND が 254 以上であることと同値のため、
+/// 8 画素（32 バイト）単位で展開して高速判定し、透過画素を 1 つでも検出した時点で早期リターンする。
 fn is_effectively_opaque_rgba(rgba_bytes: &[u8]) -> bool {
     if rgba_bytes.is_empty() || rgba_bytes.len() % 4 != 0 {
         return false;
     }
-    rgba_bytes.chunks_exact(4).all(|px| px[3] >= 254)
+    let mut chunks = rgba_bytes.chunks_exact(32);
+    for c in &mut chunks {
+        if (c[3] & c[7] & c[11] & c[15] & c[19] & c[23] & c[27] & c[31]) < 254 {
+            return false;
+        }
+    }
+    chunks.remainder().chunks_exact(4).all(|px| px[3] >= 254)
 }
 
-/// 生ピクセル配列を受け取り、Lanczos3 補間（スレッドローカルバッファ再利用）により
-/// 最大 384px にリサイズした高品質サムネイル（PNG または JPEG バイト列）を生成する。
+/// 生ピクセル配列を受け取り、Bilinear 適応畳み込み（スレッドローカルバッファ再利用）により
+/// 最大 384px にリサイズしたサムネイル（PNG または JPEG バイト列）を生成する。
+/// - 縮小アルゴリズムには `ResizeAlg::Convolution(FilterType::Bilinear)` を採用し、
+///   縮小比に応じた適応カーネルでモアレ・ジャギーを抑制しつつ演算量を抑える。
+/// - 実質不透明な RGBA8（全画素 `alpha >= 254`）は事前判定で `use_alpha(false)` とし、
+///   `fast_image_resize` 内部の元画像全画素に対するアルファ乗算・除算バッファコピーを省略する。
+///   透過画素を含む画像では `use_alpha(true)` を維持してエッジの色にじみを防ぐ。
 pub(crate) fn resize_and_encode_thumbnail(
     raw_pixels: Vec<u8>,
     width: u32,
@@ -642,68 +762,95 @@ pub(crate) fn resize_and_encode_thumbnail(
     let dst_w_nz = NonZeroU32::new(dst_width)?;
     let dst_h_nz = NonZeroU32::new(dst_height)?;
 
+    let is_opaque_rgba = has_alpha
+        && pixel_type == fr::PixelType::U8x4
+        && is_effectively_opaque_rgba(&raw_pixels);
+    let use_alpha = has_alpha && !is_opaque_rgba;
+
     let src_image = fr::images::Image::from_vec_u8(
         src_width.get(),
         src_height.get(),
         raw_pixels,
         pixel_type,
-    ).ok()?;
+    )
+    .ok()?;
 
-    let mut dst_image = fr::images::Image::new(
-        dst_w_nz.get(),
-        dst_h_nz.get(),
-        pixel_type,
-    );
+    let dst_len = (dst_w_nz.get() as usize) * (dst_h_nz.get() as usize) * pixel_type.size();
+    let options = fr::ResizeOptions::new()
+        .resize_alg(fr::ResizeAlg::Convolution(fr::FilterType::Bilinear))
+        .use_alpha(use_alpha);
 
-    // Lanczos3 高品質補間により縮小時のディテール損失を最小化
-    let options = fr::ResizeOptions::new().resize_alg(
-        fr::ResizeAlg::Interpolation(fr::FilterType::Lanczos3)
-    );
-
-    let resize_ok = THUMB_RESIZER.with(|resizer| {
-        resizer.borrow_mut().resize(&src_image, &mut dst_image, Some(&options)).is_ok()
-    });
-
-    if !resize_ok {
-        return None;
-    }
-
-    let buffer = dst_image.into_vec();
-    let mut bytes: Vec<u8> = Vec::new();
-    let mut cursor = std::io::Cursor::new(&mut bytes);
-
-    use image::ImageEncoder;
-    let encode_ok = if has_alpha {
-        if is_effectively_opaque_rgba(&buffer) {
-            let mut rgb_buffer = Vec::with_capacity((dst_width as usize) * (dst_height as usize) * 3);
-            for px in buffer.chunks_exact(4) {
-                rgb_buffer.push(px[0]);
-                rgb_buffer.push(px[1]);
-                rgb_buffer.push(px[2]);
-            }
-            use image::codecs::jpeg::JpegEncoder;
-            let encoder = JpegEncoder::new_with_quality(&mut cursor, 85);
-            encoder.write_image(&rgb_buffer, dst_width, dst_height, image::ExtendedColorType::Rgb8).is_ok()
-        } else {
-            use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-            let encoder = PngEncoder::new_with_quality(
-                &mut cursor,
-                CompressionType::Fast,
-                FilterType::Adaptive,
-            );
-            encoder.write_image(&buffer, dst_width, dst_height, image::ExtendedColorType::Rgba8).is_ok()
+    THUMB_DST_BUFFER.with(|dst_cell| {
+        let mut dst_buf = dst_cell.borrow_mut();
+        if dst_buf.len() < dst_len {
+            dst_buf.resize(dst_len, 0);
         }
-    } else {
-        use image::codecs::jpeg::JpegEncoder;
-        let encoder = JpegEncoder::new_with_quality(&mut cursor, 80);
-        encoder.write_image(&buffer, dst_width, dst_height, image::ExtendedColorType::Rgb8).is_ok()
-    };
+        let dst_slice = &mut dst_buf[..dst_len];
 
-    if encode_ok {
-        Some(bytes)
-    } else {
-        None
-    }
+        let resize_ok = fr::images::Image::from_slice_u8(
+            dst_w_nz.get(),
+            dst_h_nz.get(),
+            dst_slice,
+            pixel_type,
+        )
+        .ok()
+        .map(|mut dst_image| {
+            THUMB_RESIZER.with(|resizer| {
+                resizer.borrow_mut().resize(&src_image, &mut dst_image, Some(&options)).is_ok()
+            })
+        })
+        .unwrap_or(false);
+
+        if !resize_ok {
+            return None;
+        }
+
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut cursor = std::io::Cursor::new(&mut bytes);
+
+        use image::ImageEncoder;
+        let encode_ok = if has_alpha {
+            let encode_as_opaque_jpeg = is_opaque_rgba || is_effectively_opaque_rgba(dst_slice);
+            if encode_as_opaque_jpeg {
+                THUMB_RGB_BUFFER.with(|rgb_cell| {
+                    let mut rgb_buffer = rgb_cell.borrow_mut();
+                    rgb_buffer.clear();
+                    let needed_rgb = (dst_width as usize) * (dst_height as usize) * 3;
+                    if rgb_buffer.capacity() < needed_rgb {
+                        rgb_buffer.reserve(needed_rgb);
+                    }
+                    for px in dst_slice.chunks_exact(4) {
+                        rgb_buffer.push(px[0]);
+                        rgb_buffer.push(px[1]);
+                        rgb_buffer.push(px[2]);
+                    }
+                    use image::codecs::jpeg::JpegEncoder;
+                    let encoder = JpegEncoder::new_with_quality(&mut cursor, 85);
+                    encoder
+                        .write_image(&rgb_buffer, dst_width, dst_height, image::ExtendedColorType::Rgb8)
+                        .is_ok()
+                })
+            } else {
+                use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+                let encoder = PngEncoder::new_with_quality(
+                    &mut cursor,
+                    CompressionType::Fast,
+                    FilterType::Adaptive,
+                );
+                encoder
+                    .write_image(dst_slice, dst_width, dst_height, image::ExtendedColorType::Rgba8)
+                    .is_ok()
+            }
+        } else {
+            use image::codecs::jpeg::JpegEncoder;
+            let encoder = JpegEncoder::new_with_quality(&mut cursor, 80);
+            encoder
+                .write_image(dst_slice, dst_width, dst_height, image::ExtendedColorType::Rgb8)
+                .is_ok()
+        };
+
+        if encode_ok { Some(bytes) } else { None }
+    })
 }
 
 /// 64KB の大容量バッファを備えた BufReader を介して画像ファイルをオープン・デコードする。
@@ -874,7 +1021,6 @@ pub(crate) fn encode_dynamic_image_thumbnail(img: image::DynamicImage) -> Option
     let height = img.height();
 
     use fast_image_resize as fr;
-    // into_rgba8 / into_rgb8 を使用して DynamicImage 内部バッファの不要な原寸複製を完全に排除
     let (pixel_type, raw_pixels) = if has_alpha {
         let rgba = img.into_rgba8();
         (fr::PixelType::U8x4, rgba.into_raw())
@@ -883,13 +1029,7 @@ pub(crate) fn encode_dynamic_image_thumbnail(img: image::DynamicImage) -> Option
         (fr::PixelType::U8x3, rgb.into_raw())
     };
 
-    resize_and_encode_thumbnail(
-        raw_pixels,
-        width,
-        height,
-        pixel_type,
-        has_alpha,
-    )
+    resize_and_encode_thumbnail(raw_pixels, width, height, pixel_type, has_alpha)
 }
 
 /// 音声ファイルから埋め込みカバー画像を抽出し、既存画像経路と同じくサムネイルを生成する（カバー無しは None）
@@ -1172,7 +1312,16 @@ pub(crate) fn commit_pending_thumbnails_batch(
     if pending_writes.is_empty() {
         return Ok(0);
     }
-    let mut conn = db_conn.get().map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let Ok(mut conn) = db_conn.get() else {
+        return Err(rusqlite::Error::InvalidQuery);
+    };
+    commit_pending_thumbnails_batch_on_conn(&mut conn, pending_writes)
+}
+
+fn commit_pending_thumbnails_batch_on_conn(
+    conn: &mut rusqlite::Connection,
+    pending_writes: &[PendingThumbnailWrite],
+) -> Result<usize, rusqlite::Error> {
     let sql_with_hash = "INSERT INTO cache (hash_key, thumbnail, path, mtime, last_accessed, size, content_hash, content_hash_ver)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, CASE WHEN ?7 IS NOT NULL THEN 1 ELSE 0 END)
          ON CONFLICT(hash_key) DO UPDATE SET
@@ -1237,7 +1386,8 @@ pub(crate) fn commit_pending_thumbnails_batch(
         return Ok(1);
     }
 
-    let tx = conn.transaction()?;
+    // WAL モード下で読み取りから書き込みへの昇格競合（busy_timeout を待たない即時 SQLITE_BUSY）を防ぐため IMMEDIATE で開始する
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     {
         match tx.prepare_cached(sql_with_hash) {
             Ok(mut stmt) => {
@@ -1531,51 +1681,54 @@ pub(crate) fn precache_entries_chunk(
 ) -> (usize, usize) {
     use rayon::prelude::*;
 
-    let computed: Vec<(Option<MetadataCacheRow>, Option<PendingThumbnailWrite>)> = items
-        .par_iter()
-        .map(|(path, mtime, ctime, size)| {
-            let clean_path = path.replace("\\\\?\\", "");
-            let hash_key = crate::utils::hash_path_mtime_hex(&clean_path, *mtime);
+    let computed: Vec<(Option<MetadataCacheRow>, Option<PendingThumbnailWrite>)> =
+        crate::run_on_background_pool(|| {
+            items
+                .par_iter()
+                .map(|(path, mtime, ctime, size)| {
+                    let clean_path = path.replace("\\\\?\\", "");
+                    let hash_key = crate::utils::hash_path_mtime_hex(&clean_path, *mtime);
 
-            let (mut has_thumb, mut has_meta) = (false, false);
-            if let Ok(conn) = db_conn.get() {
-                if let Ok(mut stmt) = conn.prepare_cached(
-                    "SELECT (thumbnail IS NOT NULL), (metadata IS NOT NULL AND metadata != '') FROM cache WHERE hash_key = ?"
-                ) {
-                    if let Ok((t, m)) = stmt.query_row([&hash_key], |row| {
-                        Ok((
-                            row.get::<_, bool>(0).unwrap_or(false),
-                            row.get::<_, bool>(1).unwrap_or(false),
-                        ))
-                    }) {
-                        has_thumb = t;
-                        has_meta = m;
+                    let (mut has_thumb, mut has_meta) = (false, false);
+                    if let Ok(conn) = db_conn.get() {
+                        if let Ok(mut stmt) = conn.prepare_cached(
+                            "SELECT (thumbnail IS NOT NULL), (metadata IS NOT NULL AND metadata != '') FROM cache WHERE hash_key = ?"
+                        ) {
+                            if let Ok((t, m)) = stmt.query_row([&hash_key], |row| {
+                                Ok((
+                                    row.get::<_, bool>(0).unwrap_or(false),
+                                    row.get::<_, bool>(1).unwrap_or(false),
+                                ))
+                            }) {
+                                has_thumb = t;
+                                has_meta = m;
+                            }
+                        }
                     }
-                }
-            }
 
-            let pending_meta = if !has_meta {
-                get_full_metadata_for_path_with_stat_inner(
-                    path,
-                    *mtime,
-                    *ctime,
-                    *size,
-                    db_conn,
-                    false,
-                ).3
-            } else {
-                None
-            };
+                    let pending_meta = if !has_meta {
+                        get_full_metadata_for_path_with_stat_inner(
+                            path,
+                            *mtime,
+                            *ctime,
+                            *size,
+                            db_conn,
+                            false,
+                        ).3
+                    } else {
+                        None
+                    };
 
-            let pending_thumb = if !has_thumb {
-                generate_thumbnail_compute_only(path, *mtime, Some(&hash_key), db_conn).1
-            } else {
-                None
-            };
+                    let pending_thumb = if !has_thumb {
+                        generate_thumbnail_compute_only(path, *mtime, Some(&hash_key), db_conn).1
+                    } else {
+                        None
+                    };
 
-            (pending_meta, pending_thumb)
-        })
-        .collect();
+                    (pending_meta, pending_thumb)
+                })
+                .collect()
+        });
 
     let mut pending_meta_rows = Vec::new();
     let mut pending_thumb_writes = Vec::new();
@@ -3541,6 +3694,209 @@ mod tests {
         assert_eq!(wrapped_pending.bytes, direct_pending.bytes);
         assert_eq!(wrapped_pending.content_hash, direct_pending.content_hash);
         assert_eq!(wrapped_pending.file_size, direct_pending.file_size);
+    }
+
+    #[test]
+    fn test_is_effectively_opaque_rgba_unrolled_boundaries() {
+        assert!(!is_effectively_opaque_rgba(&[]));
+        assert!(!is_effectively_opaque_rgba(&[255, 255, 255]));
+
+        for pixel_count in [1usize, 7, 8, 9, 15, 16, 17, 25] {
+            let mut buf = vec![0u8; pixel_count * 4];
+            for i in 0..pixel_count {
+                buf[i * 4 + 3] = if i % 2 == 0 { 255 } else { 254 };
+            }
+            assert!(
+                is_effectively_opaque_rgba(&buf),
+                "pixel_count={} で alpha が 254/255 のみなら true",
+                pixel_count
+            );
+
+            for bad_idx in 0..pixel_count {
+                let mut bad = buf.clone();
+                bad[bad_idx * 4 + 3] = 253;
+                assert!(
+                    !is_effectively_opaque_rgba(&bad),
+                    "pixel_count={} の index={} が 253 なら false",
+                    pixel_count,
+                    bad_idx
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_resize_and_encode_thumbnail_convolution_bilinear_opaque_and_transparent() {
+        use fast_image_resize as fr;
+
+        // 1. 実質不透明 RGBA8（Stealth PNGInfo 相当の alpha=254/255）→ JPEG で縮小出力
+        let (w, h) = (768u32, 512u32);
+        let mut opaque_rgba = vec![0u8; (w * h * 4) as usize];
+        for (i, px) in opaque_rgba.chunks_exact_mut(4).enumerate() {
+            px[0] = 200;
+            px[1] = 100;
+            px[2] = 50;
+            px[3] = 254 + (i as u8 & 1);
+        }
+        let jpg_bytes = resize_and_encode_thumbnail(opaque_rgba, w, h, fr::PixelType::U8x4, true)
+            .expect("実質不透明 RGBA8 からサムネイルが生成されること");
+        assert!(jpg_bytes.starts_with(&[0xFF, 0xD8]), "実質不透明 RGBA8 は JPEG で保存されること");
+        let decoded_jpg = image::load_from_memory(&jpg_bytes).unwrap();
+        assert_eq!(decoded_jpg.width(), 384);
+        assert_eq!(decoded_jpg.height(), 256);
+
+        // 2. 透過 RGBA8（左半分が完全透明の黒、右半分が不透明の白）→ PNG で保存され黒フチが出ないこと
+        let mut trans_rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                if x < w / 2 {
+                    trans_rgba[idx..idx + 4].copy_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    trans_rgba[idx..idx + 4].copy_from_slice(&[255, 255, 255, 255]);
+                }
+            }
+        }
+        let png_bytes = resize_and_encode_thumbnail(trans_rgba, w, h, fr::PixelType::U8x4, true)
+            .expect("透過 RGBA8 からサムネイルが生成されること");
+        assert!(png_bytes.starts_with(&[0x89, b'P', b'N', b'G']), "透過 RGBA8 は PNG で保存されること");
+        let decoded_png = image::load_from_memory(&png_bytes).unwrap().to_rgba8();
+        assert_eq!(decoded_png.width(), 384);
+        assert_eq!(decoded_png.height(), 256);
+        assert_eq!(decoded_png.get_pixel(10, 128)[3], 0, "透明領域のアルファが保持されること");
+        let edge_px = decoded_png.get_pixel(192, 128);
+        assert!(edge_px[3] > 128 && edge_px[0] > 240, "use_alpha(true) により境界に黒フチがにじまないこと: {:?}", edge_px);
+
+        // 3. 連続呼び出しで再利用バッファが小さいサイズでもサイズ汚染を起こさないこと
+        let small_rgb = vec![120u8; 40 * 20 * 3];
+        let small_bytes = resize_and_encode_thumbnail(small_rgb, 40, 20, fr::PixelType::U8x3, false).unwrap();
+        let decoded_small = image::load_from_memory(&small_bytes).unwrap();
+        assert_eq!(decoded_small.width(), 40);
+        assert_eq!(decoded_small.height(), 20);
+    }
+
+    #[test]
+    fn test_compute_thumbnail_batch_reports_cancelled_and_missing_without_error() {
+        let manager = r2d2_sqlite::SqliteConnectionManager::memory();
+        let pool = r2d2::Pool::builder().max_size(2).build(manager).unwrap();
+        {
+            let conn = pool.get().unwrap();
+            conn.execute(
+                "CREATE TABLE cache (
+                    hash_key TEXT PRIMARY KEY,
+                    thumbnail BLOB,
+                    path TEXT,
+                    mtime INTEGER,
+                    last_accessed INTEGER,
+                    size INTEGER,
+                    content_hash INTEGER,
+                    content_hash_ver INTEGER
+                )",
+                [],
+            )
+            .unwrap();
+        }
+
+        // 1. 全件キャンセル時: generated=0, cancelled=true
+        let cancelled_res = compute_thumbnail_batch(
+            vec![
+                (r"Z:\nonexistent\a.png".to_string(), 100),
+                (r"Z:\nonexistent\b.png".to_string(), 200),
+            ],
+            &pool,
+            18080,
+            "tok",
+            &|| true,
+        );
+        assert_eq!(cancelled_res.len(), 2);
+        assert!(cancelled_res.iter().all(|r| r.cancelled && r.url.is_empty()));
+
+        // 2. 存在しないファイルのみ（未キャンセル）: generated=0, cancelled=false, url 空
+        let missing_res = compute_thumbnail_batch(
+            vec![(r"Z:\veloce_definitely_missing_dir_xyz\missing.png".to_string(), 0)],
+            &pool,
+            18080,
+            "tok",
+            &|| false,
+        );
+        assert_eq!(missing_res.len(), 1);
+        assert!(!missing_res[0].cancelled);
+        assert!(missing_res[0].url.is_empty());
+
+        // 3. 背景バッチが表示中割り込み（is_preempted=true）で譲歩打ち切りされること
+        let preempted_res = compute_thumbnail_batch_with_priority(
+            vec![
+                (r"Z:\nonexistent\p1.png".to_string(), 1),
+                (r"Z:\nonexistent\p2.png".to_string(), 2),
+            ],
+            &pool,
+            18080,
+            "tok",
+            &|| false,
+            &|| true,
+            true,
+        );
+        assert_eq!(preempted_res.len(), 2);
+        assert!(preempted_res.iter().all(|r| r.cancelled && r.url.is_empty()));
+    }
+
+    #[test]
+    fn test_commit_pending_thumbnails_batch_concurrent_immediate_succeeds() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db_path = temp_dir.path().join("concurrent_commit.db");
+        let manager = r2d2_sqlite::SqliteConnectionManager::file(&db_path).with_init(|conn| {
+            conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;")
+        });
+        let pool = r2d2::Pool::builder().max_size(8).build(manager).unwrap();
+        {
+            let conn = pool.get().unwrap();
+            conn.execute(
+                "CREATE TABLE cache (
+                    hash_key TEXT PRIMARY KEY,
+                    thumbnail BLOB,
+                    path TEXT,
+                    mtime INTEGER,
+                    last_accessed INTEGER,
+                    size INTEGER,
+                    content_hash INTEGER,
+                    content_hash_ver INTEGER
+                )",
+                [],
+            )
+            .unwrap();
+        }
+
+        // 複数スレッドから同時に複数件バッチをコミットしても IMMEDIATE + busy_timeout により失敗しないこと
+        let mut handles = Vec::new();
+        for t in 0..4usize {
+            let p = pool.clone();
+            handles.push(std::thread::spawn(move || {
+                for r in 0..8usize {
+                    let writes = (0..4usize)
+                        .map(|i| PendingThumbnailWrite {
+                            hash_key: format!("k_{}_{}_{}", t, r, i),
+                            clean_path: format!(r"C:\img\{}_{}_{}.png", t, r, i),
+                            mtime: 1000 + i as u64,
+                            bytes: vec![0xFF, 0xD8, 0xFF, 0xD9],
+                            now: 1700000000,
+                            content_hash: Some((t * 100 + r * 10 + i) as i64),
+                            file_size: Some(4),
+                        })
+                        .collect::<Vec<_>>();
+                    commit_pending_thumbnails_batch(&p, &writes)
+                        .expect("並行 IMMEDIATE コミットが成功すること");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let count: i64 = pool
+            .get()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM cache", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 4 * 8 * 4);
     }
 
 }

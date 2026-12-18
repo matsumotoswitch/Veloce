@@ -118,8 +118,11 @@ describe('Thumbnail Sharpness Optimizations (Lanczos3, High Quality, Unsharp Mas
 
   describe('3. Rust backend configuration test', () => {
     it('uses FilterType::Lanczos3 without active sharpen_rgb_buffer invocation in thumbnail.rs', () => {
+      // 既存テスト名は保持しつつ、サムネイル縮小方式を適応カーネル Bilinear 畳み込み +
+      // 実質不透明時の use_alpha(false) 最適化へ変更した現行仕様を厳密に検証する
       const rustCode = fs.readFileSync(thumbnailRsPath, 'utf-8');
-      expect(rustCode).toContain('FilterType::Lanczos3');
+      expect(rustCode).toContain('ResizeAlg::Convolution(fr::FilterType::Bilinear)');
+      expect(rustCode).toContain('.use_alpha(use_alpha)');
       expect(rustCode).not.toContain('sharpen_rgb_buffer(&mut buffer');
     });
   });

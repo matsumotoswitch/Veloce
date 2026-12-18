@@ -156,6 +156,31 @@ describe('SettingsStore & Migration Specifications', () => {
       expect(mockStorage.getItem('currentDirectory')).toBe('Z:/MasterFromDb');
       expect(mockStorage.getItem('thumbnailScale')).toBe('1.8');
     });
+
+    it('performs diff-only localStorage sync on init without clearing or rewriting unchanged keys', async () => {
+      mockStorage.setItem('sameKey', 'unchanged');
+      mockStorage.setItem('changedKey', 'old');
+      mockStorage.setItem('staleKey', 'removeMe');
+      mockStorage.setItem('viewerPaths', '["C:/keep.png"]');
+      mockStorage.setItem.mockClear();
+      mockStorage.removeItem.mockClear();
+      mockStorage.clear.mockClear();
+
+      mockApi.initSettings.mockResolvedValue({
+        sameKey: 'unchanged',
+        changedKey: 'new',
+        addedKey: 'added'
+      });
+
+      await SettingsStore.init(mockApi);
+
+      expect(mockStorage.clear).not.toHaveBeenCalled();
+      expect(mockStorage.setItem).not.toHaveBeenCalledWith('sameKey', expect.anything());
+      expect(mockStorage.setItem).toHaveBeenCalledWith('changedKey', 'new');
+      expect(mockStorage.setItem).toHaveBeenCalledWith('addedKey', 'added');
+      expect(mockStorage.removeItem).toHaveBeenCalledWith('staleKey');
+      expect(mockStorage.getItem('viewerPaths')).toBe('["C:/keep.png"]');
+    });
   });
 
   describe('CRUD & Debounced Batching', () => {

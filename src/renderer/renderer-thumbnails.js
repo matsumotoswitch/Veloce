@@ -876,7 +876,9 @@ export class ThumbnailQueueManager {
     this.completedCount = 0;
     this._preloadAnchor = 0;
     this._preloadWrapped = false;
-    this._preloadFetchId = 0;
+    // 進行中の旧フォルダ向け getPreloadItems 応答を確実に無効化するため、0 リセットではなく単調増加させる
+    this._preloadFetchId = (this._preloadFetchId || 0) + 1;
+    appState.isFetchingPreload = false;
     if (this._trackedPaths) this._trackedPaths.clear();
     if (this._progressFadeTimeout) {
       clearTimeout(this._progressFadeTimeout);
@@ -1470,7 +1472,11 @@ export class ThumbnailQueueManager {
     };
 
     try {
-      const results = await window.veloceAPI.generateThumbnailBatch(paths);
+      // 画面外・先読み・再構築バッチは背景専用 API 経由で Rust 側背景プールへ送る（表示中優先・割り込み譲歩対応）
+      const invokeBatch = (!isViewport && window.veloceAPI && typeof window.veloceAPI.generateBackgroundThumbnailBatch === 'function')
+        ? window.veloceAPI.generateBackgroundThumbnailBatch
+        : window.veloceAPI.generateThumbnailBatch;
+      const results = await invokeBatch(paths);
       if (signal.aborted) return;
 
       const resultMap = new Map();

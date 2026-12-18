@@ -1686,6 +1686,38 @@ describe('Thumbnail Cache Rebuild Bug Fixes', () => {
 
         expect(abortSpy).toHaveBeenCalled();
       });
+
+      it('should route off-screen batches to generateBackgroundThumbnailBatch when available while keeping viewport on generateThumbnailBatch', async () => {
+        const bgResolvers = [];
+        window.veloceAPI.generateBackgroundThumbnailBatch = vi.fn((paths) => new Promise((resolve) => {
+          bgResolvers.push({ paths, resolve });
+        }));
+        testAppState.viewportPathSet = new Set(['C:/test/vp1.jpg']);
+        testAppState.visiblePathSet = new Set(['C:/test/vp1.jpg', 'C:/test/bg1.jpg']);
+        vi.spyOn(manager, 'runTask').mockImplementation(() => {});
+
+        manager.enqueuePriorityBatch(['C:/test/vp1.jpg', 'C:/test/bg1.jpg'], true);
+        expect(window.veloceAPI.generateThumbnailBatch).toHaveBeenCalledTimes(1);
+        expect(window.veloceAPI.generateThumbnailBatch).toHaveBeenCalledWith(['C:/test/vp1.jpg']);
+        expect(window.veloceAPI.generateBackgroundThumbnailBatch).not.toHaveBeenCalled();
+
+        resolvers[0].resolve(makeResults(['C:/test/vp1.jpg']));
+        await flush();
+
+        expect(window.veloceAPI.generateBackgroundThumbnailBatch).toHaveBeenCalledTimes(1);
+        expect(window.veloceAPI.generateBackgroundThumbnailBatch).toHaveBeenCalledWith(['C:/test/bg1.jpg']);
+        expect(bgResolvers.length).toBe(1);
+      });
+
+      it('should invalidate in-flight preload fetch IDs and reset isFetchingPreload on clear()', () => {
+        manager._preloadFetchId = 3;
+        testAppState.isFetchingPreload = true;
+
+        manager.clear();
+
+        expect(manager._preloadFetchId).toBeGreaterThan(3);
+        expect(testAppState.isFetchingPreload).toBe(false);
+      });
     });
 
     describe('Phase 9-3: Blob URL Cache LRU & Byte-Based Eviction', () => {

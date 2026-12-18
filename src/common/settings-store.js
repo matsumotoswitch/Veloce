@@ -120,26 +120,34 @@
       this._cache = Object.assign({}, loadedSettings);
       this._initialized = true;
 
-      // 4. localStorage も DB の内容で最新化（ケース3・4で localStorage を DB の真実の内容に同期）
+      // 4. localStorage も DB の内容で最新化（ケース3・4で DB 優先の差分同期を行い、一致キーの冗長な同期書込を回避）
       try {
         const storage = typeof window !== 'undefined' && window.localStorage ? window.localStorage : (global.localStorage || null);
         if (storage) {
-          // 一時キーを退避
-          const tempPaths = storage.getItem('viewerPaths');
-          const tempIndex = storage.getItem('viewerStartIndex');
-          const tempData = storage.getItem('viewerInitialData');
+          const isTempKey = (k) => k === 'viewerPaths' || k === 'viewerStartIndex' || k === 'viewerInitialData';
+          const cacheKeys = Object.keys(this._cache);
 
-          if (typeof storage.clear === 'function') {
-            storage.clear();
+          // localStorage にのみ残存する不要キーを削除（一時キーは保持）
+          const keysToRemove = [];
+          const len = storage.length || 0;
+          for (let i = 0; i < len; i++) {
+            const k = storage.key(i);
+            if (k && !isTempKey(k) && !Object.prototype.hasOwnProperty.call(this._cache, k)) {
+              keysToRemove.push(k);
+            }
+          }
+          for (let i = 0; i < keysToRemove.length; i++) {
+            storage.removeItem(keysToRemove[i]);
           }
 
-          for (const k of Object.keys(this._cache)) {
-            storage.setItem(k, this._cache[k]);
+          // 値が異なる、または未存在のキーのみ書き込む
+          for (let i = 0; i < cacheKeys.length; i++) {
+            const k = cacheKeys[i];
+            const nextVal = String(this._cache[k]);
+            if (storage.getItem(k) !== nextVal) {
+              storage.setItem(k, nextVal);
+            }
           }
-
-          if (tempPaths !== null && tempPaths !== undefined) storage.setItem('viewerPaths', tempPaths);
-          if (tempIndex !== null && tempIndex !== undefined) storage.setItem('viewerStartIndex', tempIndex);
-          if (tempData !== null && tempData !== undefined) storage.setItem('viewerInitialData', tempData);
         }
       } catch (e) {
         console.warn('[SettingsStore] Failed to sync localStorage with DB settings:', e);
